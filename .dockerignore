@@ -1,0 +1,7 @@
+.git
+.github
+README.md
+tools
+*.vvm
+*.exe
+coverage.out

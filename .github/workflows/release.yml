@@ -1,0 +1,157 @@
+name: release
+
+on:
+  push:
+    # release/next picks up maintainer edits to VERSION on the open release PR
+    branches: [main, 'release/next']
+  pull_request:
+    types: [closed]
+    branches: [main]
+  # Manual prerelease runs and tag-chained GHCR publish dispatches arrive here
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Optional prerelease identifier (e.g. beta, rc)'
+        required: false
+        default: ''
+
+permissions: {}
+
+jobs:
+  pr:
+    if: |
+      !github.event.repository.fork
+      && (
+        (
+          github.event_name == 'push'
+          && (
+            github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+            || github.ref == 'refs/heads/release/next'
+          )
+        ) || (
+          github.event_name == 'workflow_dispatch'
+          && !startsWith(github.ref, 'refs/tags/')
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Create or update draft release PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ -n "${PRERELEASE}" ]; then
+            go run ./tools/release pr --prerelease "${PRERELEASE}"
+          else
+            go run ./tools/release pr
+          fi
+
+  release:
+    if: |
+      github.event_name == 'pull_request'
+      && github.event.pull_request.merged == true
+      && (
+        github.event.pull_request.head.ref == 'release/next'
+        || github.event.pull_request.head.ref == 'release/prerelease'
+      )
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Tag merged release PR and dispatch GHCR publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PUBLISH_WORKFLOW: release.yml
+        run: go run ./tools/release tag
+
+  publish-ghcr:
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: minimal
+            vvm_files: "0.vvm"
+          - variant: commercial
+            # Excludes VVMs containing characters with corporate/commercial prior-approval terms (6,7,15,16,17,18,20)
+            vvm_files: "0.vvm 1.vvm 2.vvm 3.vvm 4.vvm 5.vvm 8.vvm 9.vvm 10.vvm 11.vvm 12.vvm 13.vvm 14.vvm 19.vvm 21.vvm 22.vvm 23.vvm 24.vvm 25.vvm"
+          - variant: full
+            vvm_files: "0.vvm 1.vvm 2.vvm 3.vvm 4.vvm 5.vvm 6.vvm 7.vvm 8.vvm 9.vvm 10.vvm 11.vvm 12.vvm 13.vvm 14.vvm 15.vvm 16.vvm 17.vvm 18.vvm 19.vvm 20.vvm 21.vvm 22.vvm 23.vvm 24.vvm 25.vvm"
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}-${{ matrix.variant }}
+            type=semver,pattern={{version}},enable=${{ matrix.variant == 'minimal' }}
+            type=raw,value=${{ matrix.variant }},enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ matrix.variant == 'minimal' && !contains(github.ref_name, '-') }}
+
+      - name: Build and push GHCR image (${{ matrix.variant }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            VVM_FILES=${{ matrix.vvm_files }}
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}

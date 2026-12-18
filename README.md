@@ -1,0 +1,48 @@
+# voicevox-go
+
+Lightweight Go (CGO) VOICEVOX inference server built directly on `voicevox_core` `0.17.1` with zero-RAM startup catalog scanning, elastic VVM slot pooling (`3 -> 5`), immediate `jemalloc` RSS reclamation, official compatible endpoints, and a 1-roundtrip 24 kHz Opus / WAV API.
+
+## Quick Start (Docker / GHCR)
+
+```bash
+docker run -d --name voicevox-go -p 50021:50021 ghcr.io/liry24/voicevox-go:minimal
+```
+
+Image variants published to GHCR:
+
+| Tag | Included `.vvm` files | Notes |
+| :--- | :--- | :--- |
+| `:minimal`, `:latest` | `0.vvm` | 四国めたん, ずんだもん, 春日部つむぎ, 雨晴はう |
+| `:commercial` | Talk VVMs excluding restricted characters | Excludes `6 7 15 16 17 18 20` (corporate/commercial restriction chars) |
+| `:full` | `0.vvm` – `25.vvm` | All talk VVMs (`0.17.1`) |
+
+Custom build with `VVM_FILES`:
+
+```bash
+docker build --build-arg VVM_FILES="0.vvm 1.vvm 3.vvm" -t voicevox-go:custom .
+```
+
+## HTTP API
+
+| Endpoint | Description |
+| :--- | :--- |
+| `GET /version`, `GET /core_versions`, `GET /engine_manifest` | Engine metadata (`/version` bypasses `VV_API_KEY`) |
+| `GET /speakers`, `GET /speaker_info` | Static speaker catalog (works with 0 models loaded) |
+| `POST /audio_query`, `POST /synthesis` | Official compatible 2-step synthesis (24 kHz mono WAV) |
+| `POST /initialize_speaker`, `GET /is_initialized_speaker` | Explicit speaker load / state check |
+| `POST /v1/tts` | 1-roundtrip chunked synthesis (`length_prefixed_opus` or `wav`) |
+| `POST /v1/prewarm` | Proactive model load (`unclaimed: true \| false`) |
+| `POST /v1/unload` | Immediate unload + `jemalloc` `arena.4096.purge` |
+| `GET /v1/status` | Loaded VVM slots, remaining TTLs, RSS (MB), hit/reload counters |
+
+## Environment Variables
+
+- `VV_HOST` (default `""`), `VV_PORT` (default `50021`), `VV_API_KEY` (optional Bearer token)
+- `VV_CPU_NUM_THREADS` (default `2`), `VV_MAX_CHUNK_RUNES` (default `95`)
+- `VV_BASE_SLOTS` (`3`), `VV_MAX_SLOTS` (`5`), `VV_MAX_RSS_MB` (`2400`)
+- `VV_BASE_IDLE_TTL` (`300s`), `VV_BURST_IDLE_TTL` (`240s`), `VV_MIN_DWELL_TTL` (`90s`), `VV_UNCLAIMED_PREWARM_TTL` (`90s`)
+
+## License & Attribution
+
+- Go source code in this repository is licensed under the [MIT License](./LICENSE).
+- Container images (`ghcr.io/liry24/voicevox-go`, `LicenseRef-VOICEVOX-Composite`) include `voicevox_core` (MIT), `voicevox_onnxruntime`, `voicevox_vvm`, and Open JTalk dictionary (Modified BSD); see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) and `/usr/share/licenses/voicevox-go/TERMS.txt`. When publishing generated audio, include the required VOICEVOX attribution (e.g., `VOICEVOX:ずんだもん`).

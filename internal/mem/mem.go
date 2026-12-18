@@ -1,0 +1,48 @@
+package mem
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// Reclaimer manages OS-level memory reclamation and process RSS inspection.
+type Reclaimer interface {
+	Purge() error
+	DropPageCache(path string) error
+	CurrentRSSMB() (float64, error)
+}
+
+// DefaultReclaimer delegates to platform-specific memory reclamation and RSS measurement.
+type DefaultReclaimer struct{}
+
+// Purge returns unused allocator arenas to the OS immediately.
+func (DefaultReclaimer) Purge() error {
+	return Purge()
+}
+
+// DropPageCache advises the kernel to drop page cache entries for the given file.
+func (DefaultReclaimer) DropPageCache(path string) error {
+	return DropPageCache(path)
+}
+
+// CurrentRSSMB returns the process resident set size in MiB.
+func (DefaultReclaimer) CurrentRSSMB() (float64, error) {
+	return CurrentRSSMB()
+}
+
+// parseStatmRSSBytes parses the second field (resident pages) of Linux /proc/self/statm.
+func parseStatmRSSBytes(content string, pageSize int) (uint64, error) {
+	if pageSize <= 0 {
+		return 0, fmt.Errorf("invalid page size: %d", pageSize)
+	}
+	fields := strings.Fields(content)
+	if len(fields) < 2 {
+		return 0, fmt.Errorf("unexpected /proc/self/statm format: %q", strings.TrimSpace(content))
+	}
+	residentPages, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse resident pages from /proc/self/statm: %w", err)
+	}
+	return residentPages * uint64(pageSize), nil
+}
