@@ -1,0 +1,965 @@
+package pool
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+
+	"github.com/liry24/voicevox-go/internal/catalog"
+	"github.com/liry24/voicevox-go/internal/core"
+	"github.com/liry24/voicevox-go/internal/mem"
+)
+
+const (
+	DefaultBaseSlots           = 3
+	DefaultMaxSlots            = 5
+	DefaultBaseIdleTTL         = 300 * time.Second
+	DefaultBurstIdleTTL        = 240 * time.Second
+	DefaultMinDwellTTL         = 90 * time.Second
+	DefaultUnclaimedPrewarmTTL = 90 * time.Second
+	DefaultMaxRSSMB            = 2400
+	DefaultCohortWindow        = 10 * time.Minute
+	DefaultCohortFloorTTL      = 120 * time.Second
+)
+
+var (
+	// ErrStyleNotFound indicates the requested style ID is missing from the catalog.
+	ErrStyleNotFound = errors.New("style ID not found in catalog")
+	// ErrPoolExhausted indicates every loaded slot is currently executing inference and no slot can be evicted.
+	ErrPoolExhausted = errors.New("all VVM slots are busy with active inference")
+	// ErrClosed indicates the pool has been closed.
+	ErrClosed = errors.New("VVM pool is closed")
+
+	errSkippedPoolBusy = errors.New("skipped prewarm because pool is busy")
+)
+
+// ModelLoader loads and unloads voice models in the synthesizer.
+type ModelLoader interface {
+	LoadVoiceModel(path string) (core.ModelID, error)
+	UnloadVoiceModel(id core.ModelID) error
+}
+
+// Timer abstracts a cancellable one-shot timer for deterministic testing.
+type Timer interface {
+	Stop() bool
+}
+
+// Clock abstracts wall-clock time and timers. The production implementation uses pure
+// in-process time.Now / time.AfterFunc with zero external traffic.
+type Clock interface {
+	Now() time.Time
+	AfterFunc(d time.Duration, f func()) Timer
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+func (realClock) AfterFunc(d time.Duration, f func()) Timer {
+	return time.AfterFunc(d, f)
+}
+
+// Config configures the elastic VVM slot pool and TTL lifecycle.
+type Config struct {
+	BaseSlots           int
+	MaxSlots            int
+	BaseIdleTTL         time.Duration
+	BurstIdleTTL        time.Duration
+	MinDwellTTL         time.Duration
+	UnclaimedPrewarmTTL time.Duration
+	// MaxRSSMB caps burst expansion above BaseSlots. 0 uses DefaultMaxRSSMB; negative disables RSS gating.
+	MaxRSSMB       int
+	CohortWindow   time.Duration
+	CohortFloorTTL time.Duration
+	Clock          Clock
+}
+
+// DefaultConfig returns the specification's default pool parameters.
+func DefaultConfig() Config {
+	return Config{
+		BaseSlots:           DefaultBaseSlots,
+		MaxSlots:            DefaultMaxSlots,
+		BaseIdleTTL:         DefaultBaseIdleTTL,
+		BurstIdleTTL:        DefaultBurstIdleTTL,
+		MinDwellTTL:         DefaultMinDwellTTL,
+		UnclaimedPrewarmTTL: DefaultUnclaimedPrewarmTTL,
+		MaxRSSMB:            DefaultMaxRSSMB,
+		CohortWindow:        DefaultCohortWindow,
+		CohortFloorTTL:      DefaultCohortFloorTTL,
+	}
+}
+
+func normalizeConfig(cfg Config) Config {
+	if cfg.BaseSlots <= 0 {
+		cfg.BaseSlots = DefaultBaseSlots
+	}
+	if cfg.MaxSlots <= 0 {
+		cfg.MaxSlots = DefaultMaxSlots
+	}
+	if cfg.MaxSlots < cfg.BaseSlots {
+		cfg.MaxSlots = cfg.BaseSlots
+	}
+	if cfg.BaseIdleTTL <= 0 {
+		cfg.BaseIdleTTL = DefaultBaseIdleTTL
+	}
+	if cfg.BurstIdleTTL <= 0 {
+		cfg.BurstIdleTTL = DefaultBurstIdleTTL
+	}
+	if cfg.MinDwellTTL < 0 {
+		cfg.MinDwellTTL = 0
+	} else if cfg.MinDwellTTL == 0 {
+		cfg.MinDwellTTL = DefaultMinDwellTTL
+	}
+	if cfg.UnclaimedPrewarmTTL <= 0 {
+		cfg.UnclaimedPrewarmTTL = DefaultUnclaimedPrewarmTTL
+	}
+	if cfg.MaxRSSMB == 0 {
+		cfg.MaxRSSMB = DefaultMaxRSSMB
+	}
+	if cfg.CohortWindow <= 0 {
+		cfg.CohortWindow = DefaultCohortWindow
+	}
+	if cfg.CohortFloorTTL <= 0 {
+		cfg.CohortFloorTTL = DefaultCohortFloorTTL
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = realClock{}
+	}
+	return cfg
+}
+
+type slot struct {
+	record          catalog.VVMRecord
+	loadedAt        time.Time
+	lastUsedAt      time.Time
+	lastInferenceAt time.Time
+	expiresAt       time.Time
+	inFlight        int
+	unclaimed       bool
+	isBurst         bool
+	pendingUnload   bool
+	timer           Timer
+	timerGen        uint64
+}
+
+// Lease represents an active inference reference to a loaded VVM model.
+// Callers MUST invoke Release() once inference completes.
+type Lease struct {
+	ModelID core.ModelID
+	pool    *Pool
+	once    sync.Once
+}
+
+// Release decrements the active inference reference count and executes deferred unload
+// or refreshes the slot's idle TTL timer once all concurrent leases finish.
+func (l *Lease) Release() {
+	if l == nil || l.pool == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.pool.releaseLease(l.ModelID)
+	})
+}
+
+// PrewarmResult reports the per-VVM outcome of a /v1/prewarm call.
+type PrewarmResult struct {
+	VVM        string   `json:"vvm"`
+	ModelID    string   `json:"model_id"`
+	StyleIDs   []uint32 `json:"style_ids"`
+	Status     string   `json:"status"`
+	TTLSeconds float64  `json:"ttl_seconds,omitempty"`
+	Unclaimed  bool     `json:"unclaimed"`
+}
+
+// UnloadResult reports the outcome of a /v1/unload call.
+type UnloadResult struct {
+	Unloaded    []string `json:"unloaded"`
+	Deferred    []string `json:"deferred"`
+	RSSBeforeMB float64  `json:"rss_before_mb"`
+	RSSAfterMB  float64  `json:"rss_after_mb"`
+}
+
+// SlotStatus describes a single currently loaded VVM slot for /v1/status.
+type SlotStatus struct {
+	VVM                 string   `json:"vvm"`
+	ModelID             string   `json:"model_id"`
+	StyleIDs            []uint32 `json:"style_ids"`
+	InFlight            int      `json:"in_flight"`
+	Unclaimed           bool     `json:"unclaimed"`
+	IsBurst             bool     `json:"is_burst"`
+	MinDwellProtected   bool     `json:"min_dwell_protected"`
+	PendingUnload       bool     `json:"pending_unload"`
+	RemainingTTLSeconds float64  `json:"remaining_ttl_seconds"`
+	LoadedAt            string   `json:"loaded_at"`
+}
+
+// StatusSnapshot captures the current runtime pool state and cumulative counters.
+type StatusSnapshot struct {
+	LoadedSlots     int          `json:"loaded_slots"`
+	BaseSlots       int          `json:"base_slots"`
+	MaxSlots        int          `json:"max_slots"`
+	MaxRSSMB        int          `json:"max_rss_mb"`
+	RSSMB           float64      `json:"rss_mb"`
+	Hits            uint64       `json:"hits"`
+	Loads           uint64       `json:"loads"`
+	Reloads         uint64       `json:"reloads"`
+	Evictions       uint64       `json:"evictions"`
+	ExplicitUnloads uint64       `json:"explicit_unloads"`
+	SkippedPoolBusy uint64       `json:"skipped_pool_busy"`
+	Slots           []SlotStatus `json:"slots"`
+}
+
+type loadMode uint8
+
+const (
+	loadModeAcquire loadMode = iota
+	loadModePrewarmClaimed
+	loadModePrewarmUnclaimed
+)
+
+// Pool manages elastic 3->5 VVM slot residency, TTL eviction, MinDwell protection,
+// cohort floor-touching, and singleflight load coalescing.
+type Pool struct {
+	cfg       Config
+	catalog   *catalog.Catalog
+	loader    ModelLoader
+	reclaimer mem.Reclaimer
+
+	sf     singleflight.Group
+	loadMu sync.Mutex // serializes miss/admission/eviction decisions without blocking cache hits
+	mu     sync.Mutex
+
+	slots      map[core.ModelID]*slot
+	unloading  map[core.ModelID]chan struct{}
+	everLoaded map[core.ModelID]bool
+	closed     bool
+
+	hits            uint64
+	loads           uint64
+	reloads         uint64
+	evictions       uint64
+	explicitUnloads uint64
+	skippedPoolBusy uint64
+}
+
+// New constructs a Pool with the provided catalog, model loader, reclaimer, and configuration.
+func New(cat *catalog.Catalog, loader ModelLoader, reclaimer mem.Reclaimer, cfg Config) *Pool {
+	cfg = normalizeConfig(cfg)
+	if reclaimer == nil {
+		reclaimer = mem.DefaultReclaimer{}
+	}
+	return &Pool{
+		cfg:        cfg,
+		catalog:    cat,
+		loader:     loader,
+		reclaimer:  reclaimer,
+		slots:      make(map[core.ModelID]*slot),
+		unloading:  make(map[core.ModelID]chan struct{}),
+		everLoaded: make(map[core.ModelID]bool),
+	}
+}
+
+// Acquire ensures the VVM owning styleID is loaded, triggers cohort floor-touching
+// on recently active models, and returns an active Lease.
+func (p *Pool) Acquire(ctx context.Context, styleID uint32) (*Lease, error) {
+	rec, ok := p.catalog.LookupStyle(styleID)
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrStyleNotFound, styleID)
+	}
+
+	directHit := true
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, ErrClosed
+		}
+		if waitCh, busy := p.unloading[rec.ModelID]; busy {
+			p.mu.Unlock()
+			directHit = false
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		if s, loaded := p.slots[rec.ModelID]; loaded {
+			now := p.cfg.Clock.Now()
+			if directHit {
+				p.hits++
+			}
+			s.inFlight++
+			s.unclaimed = false
+			s.pendingUnload = false
+			s.lastUsedAt = now
+			s.lastInferenceAt = now
+			if len(p.slots) <= p.cfg.BaseSlots {
+				s.isBurst = false
+			}
+			p.scheduleIdleTimerLocked(s, now, p.slotIdleTTL(s))
+			p.touchCohortLocked(rec.ModelID, now)
+			p.mu.Unlock()
+			return &Lease{
+				ModelID: rec.ModelID,
+				pool:    p,
+			}, nil
+		}
+		p.mu.Unlock()
+
+		directHit = false
+		_, err, _ := p.sf.Do(rec.ModelID.String(), func() (any, error) {
+			return nil, p.loadModel(rec, loadModeAcquire)
+		})
+		if err != nil {
+			// If a concurrent Prewarm led the singleflight and gave up due to MinDwell,
+			// retry as Acquire which can evict even MinDwell-protected idle slots if needed.
+			if errors.Is(err, errSkippedPoolBusy) {
+				continue
+			}
+			return nil, err
+		}
+	}
+}
+
+// Prewarm proactively loads the VVMs corresponding to styleIDs.
+// When unclaimed is true, slots are given UnclaimedPrewarmTTL and MinDwell-protected
+// slots are never evicted (returning "skipped_pool_busy" instead).
+func (p *Pool) Prewarm(ctx context.Context, styleIDs []uint32, unclaimed bool) ([]PrewarmResult, float64, error) {
+	if len(styleIDs) == 0 {
+		rss, _ := p.reclaimer.CurrentRSSMB()
+		return []PrewarmResult{}, rss, nil
+	}
+
+	// Validate all style IDs upfront.
+	type target struct {
+		record   catalog.VVMRecord
+		styleIDs []uint32
+	}
+	var order []core.ModelID
+	byModel := make(map[core.ModelID]*target)
+	for _, id := range styleIDs {
+		rec, ok := p.catalog.LookupStyle(id)
+		if !ok {
+			return nil, 0, fmt.Errorf("%w: %d", ErrStyleNotFound, id)
+		}
+		t, exists := byModel[rec.ModelID]
+		if !exists {
+			t = &target{record: rec}
+			byModel[rec.ModelID] = t
+			order = append(order, rec.ModelID)
+		}
+		t.styleIDs = append(t.styleIDs, id)
+	}
+
+	mode := loadModePrewarmClaimed
+	if unclaimed {
+		mode = loadModePrewarmUnclaimed
+	}
+
+	results := make([]PrewarmResult, 0, len(order))
+	for _, modelID := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		t := byModel[modelID]
+
+		res, err := p.prewarmOne(ctx, t.record, t.styleIDs, mode)
+		if err != nil {
+			return nil, 0, err
+		}
+		results = append(results, res)
+	}
+
+	rss, _ := p.reclaimer.CurrentRSSMB()
+	return results, rss, nil
+}
+
+func (p *Pool) prewarmOne(ctx context.Context, rec catalog.VVMRecord, styleIDs []uint32, mode loadMode) (PrewarmResult, error) {
+	unclaimed := mode == loadModePrewarmUnclaimed
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return PrewarmResult{}, err
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return PrewarmResult{}, ErrClosed
+		}
+		if waitCh, busy := p.unloading[rec.ModelID]; busy {
+			p.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return PrewarmResult{}, ctx.Err()
+			}
+		}
+
+		if s, loaded := p.slots[rec.ModelID]; loaded {
+			now := p.cfg.Clock.Now()
+			if !unclaimed && s.unclaimed {
+				s.unclaimed = false
+				p.scheduleIdleTimerLocked(s, now, p.slotIdleTTL(s))
+			} else if unclaimed && s.expiresAt.Sub(now) < p.cfg.UnclaimedPrewarmTTL {
+				p.scheduleIdleTimerLocked(s, now, p.cfg.UnclaimedPrewarmTTL)
+			}
+			rem := max(0, s.expiresAt.Sub(now).Seconds())
+			res := PrewarmResult{
+				VVM:        rec.FileName,
+				ModelID:    rec.ModelID.String(),
+				StyleIDs:   styleIDs,
+				Status:     "already_loaded",
+				TTLSeconds: rem,
+				Unclaimed:  s.unclaimed,
+			}
+			p.mu.Unlock()
+			return res, nil
+		}
+		p.mu.Unlock()
+
+		_, err, _ := p.sf.Do(rec.ModelID.String(), func() (any, error) {
+			return nil, p.loadModel(rec, mode)
+		})
+		if err != nil {
+			if errors.Is(err, errSkippedPoolBusy) {
+				p.mu.Lock()
+				p.skippedPoolBusy++
+				p.mu.Unlock()
+				return PrewarmResult{
+					VVM:       rec.FileName,
+					ModelID:   rec.ModelID.String(),
+					StyleIDs:  styleIDs,
+					Status:    "skipped_pool_busy",
+					Unclaimed: unclaimed,
+				}, nil
+			}
+			return PrewarmResult{}, err
+		}
+
+		p.mu.Lock()
+		if s, loaded := p.slots[rec.ModelID]; loaded {
+			now := p.cfg.Clock.Now()
+			res := PrewarmResult{
+				VVM:        rec.FileName,
+				ModelID:    rec.ModelID.String(),
+				StyleIDs:   styleIDs,
+				Status:     "loaded",
+				TTLSeconds: max(0, s.expiresAt.Sub(now).Seconds()),
+				Unclaimed:  s.unclaimed,
+			}
+			p.mu.Unlock()
+			return res, nil
+		}
+		p.mu.Unlock()
+	}
+}
+
+func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return ErrClosed
+		}
+		if _, loaded := p.slots[rec.ModelID]; loaded {
+			p.mu.Unlock()
+			return nil
+		}
+		waitCh := p.unloading[rec.ModelID]
+		if waitCh != nil {
+			p.mu.Unlock()
+			<-waitCh
+			continue
+		}
+
+		now := p.cfg.Clock.Now()
+		loadedCount := len(p.slots)
+		p.mu.Unlock()
+
+		needEviction := false
+		isBurst := false
+
+		if loadedCount < p.cfg.BaseSlots {
+			isBurst = false
+		} else if loadedCount < p.cfg.MaxSlots {
+			if p.rssAllowsBurst() {
+				isBurst = true
+			} else {
+				needEviction = true
+				isBurst = false
+			}
+		} else {
+			needEviction = true
+			isBurst = loadedCount > p.cfg.BaseSlots
+		}
+
+		if needEviction {
+			victimID, victimCh, err := p.selectAndDetachVictimLocked(mode, now)
+			if err != nil {
+				return err
+			}
+			unloadErr := p.loader.UnloadVoiceModel(victimID)
+			_ = p.reclaimer.Purge()
+
+			p.mu.Lock()
+			close(victimCh)
+			delete(p.unloading, victimID)
+			if unloadErr == nil {
+				p.evictions++
+			}
+			newCount := len(p.slots)
+			p.mu.Unlock()
+
+			if unloadErr != nil {
+				return fmt.Errorf("evict victim %s: %w", victimID.String(), unloadErr)
+			}
+			isBurst = newCount >= p.cfg.BaseSlots
+		}
+
+		loadedID, err := p.loader.LoadVoiceModel(rec.FilePath)
+		if err != nil {
+			return fmt.Errorf("load model %s: %w", rec.FileName, err)
+		}
+		if loadedID != rec.ModelID {
+			_ = p.loader.UnloadVoiceModel(loadedID)
+			return fmt.Errorf("loaded model UUID mismatch for %s: got %s, catalog %s", rec.FileName, loadedID.String(), rec.ModelID.String())
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = p.loader.UnloadVoiceModel(loadedID)
+			_ = p.reclaimer.Purge()
+			return ErrClosed
+		}
+		now = p.cfg.Clock.Now()
+		if p.everLoaded[loadedID] {
+			p.reloads++
+		} else {
+			p.loads++
+			p.everLoaded[loadedID] = true
+		}
+
+		s := &slot{
+			record:     rec,
+			loadedAt:   now,
+			lastUsedAt: now,
+			unclaimed:  mode == loadModePrewarmUnclaimed,
+			isBurst:    isBurst && len(p.slots) >= p.cfg.BaseSlots,
+		}
+		p.slots[loadedID] = s
+		p.scheduleIdleTimerLocked(s, now, p.slotIdleTTL(s))
+		p.mu.Unlock()
+		return nil
+	}
+}
+
+func (p *Pool) rssAllowsBurst() bool {
+	if p.cfg.MaxRSSMB < 0 {
+		return true
+	}
+	rss, err := p.reclaimer.CurrentRSSMB()
+	if err != nil || rss <= 0 {
+		return true
+	}
+	return rss <= float64(p.cfg.MaxRSSMB)
+}
+
+func (p *Pool) selectAndDetachVictimLocked(mode loadMode, now time.Time) (core.ModelID, chan struct{}, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed {
+		return core.ModelID{}, nil, ErrClosed
+	}
+
+	var victim *slot
+	isPrewarm := mode != loadModeAcquire
+
+	// 1. Prefer idle slots past MinDwellTTL (strictly LRU).
+	for _, s := range p.slots {
+		if s.inFlight > 0 || s.pendingUnload {
+			continue
+		}
+		if now.Sub(s.loadedAt) < p.cfg.MinDwellTTL {
+			continue
+		}
+		if victim == nil || s.lastUsedAt.Before(victim.lastUsedAt) ||
+			(s.lastUsedAt.Equal(victim.lastUsedAt) && s.record.ModelID.String() < victim.record.ModelID.String()) {
+			victim = s
+		}
+	}
+
+	// Prewarm must never evict MinDwell-protected slots.
+	if victim == nil && isPrewarm {
+		return core.ModelID{}, nil, errSkippedPoolBusy
+	}
+
+	// 2. For real Acquire requests, fall back to idle unclaimed slots, then oldest idle slot.
+	if victim == nil {
+		for _, s := range p.slots {
+			if s.inFlight > 0 || s.pendingUnload || !s.unclaimed {
+				continue
+			}
+			if victim == nil || s.lastUsedAt.Before(victim.lastUsedAt) {
+				victim = s
+			}
+		}
+	}
+	if victim == nil {
+		for _, s := range p.slots {
+			if s.inFlight > 0 || s.pendingUnload {
+				continue
+			}
+			if victim == nil || s.lastUsedAt.Before(victim.lastUsedAt) {
+				victim = s
+			}
+		}
+	}
+
+	if victim == nil {
+		return core.ModelID{}, nil, ErrPoolExhausted
+	}
+
+	id := victim.record.ModelID
+	stopTimerLocked(victim)
+	delete(p.slots, id)
+	ch := make(chan struct{})
+	p.unloading[id] = ch
+	return id, ch, nil
+}
+
+func (p *Pool) releaseLease(modelID core.ModelID) {
+	p.mu.Lock()
+	s, ok := p.slots[modelID]
+	if !ok {
+		p.mu.Unlock()
+		return
+	}
+	if s.inFlight > 0 {
+		s.inFlight--
+	}
+	if s.inFlight > 0 {
+		p.mu.Unlock()
+		return
+	}
+
+	if s.pendingUnload {
+		stopTimerLocked(s)
+		delete(p.slots, modelID)
+		ch := make(chan struct{})
+		p.unloading[modelID] = ch
+		p.mu.Unlock()
+
+		err := p.loader.UnloadVoiceModel(modelID)
+		_ = p.reclaimer.Purge()
+
+		p.mu.Lock()
+		close(ch)
+		delete(p.unloading, modelID)
+		if err == nil {
+			p.explicitUnloads++
+		}
+		p.mu.Unlock()
+		return
+	}
+
+	now := p.cfg.Clock.Now()
+	s.lastUsedAt = now
+	if len(p.slots) <= p.cfg.BaseSlots {
+		s.isBurst = false
+	}
+	p.scheduleIdleTimerLocked(s, now, p.slotIdleTTL(s))
+	p.mu.Unlock()
+}
+
+// Unload explicitly unloads all models (all=true) or the models corresponding to styleIDs.
+// Idle models are unloaded immediately followed by memory purge; models with active inference
+// are marked for deferred unload immediately upon lease release.
+func (p *Pool) Unload(all bool, styleIDs []uint32) (UnloadResult, error) {
+	rssBefore, _ := p.reclaimer.CurrentRSSMB()
+
+	var targetIDs []core.ModelID
+	if !all {
+		seen := make(map[core.ModelID]bool)
+		for _, sid := range styleIDs {
+			rec, ok := p.catalog.LookupStyle(sid)
+			if !ok {
+				return UnloadResult{}, fmt.Errorf("%w: %d", ErrStyleNotFound, sid)
+			}
+			if !seen[rec.ModelID] {
+				seen[rec.ModelID] = true
+				targetIDs = append(targetIDs, rec.ModelID)
+			}
+		}
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return UnloadResult{}, ErrClosed
+	}
+
+	if all {
+		for id := range p.slots {
+			targetIDs = append(targetIDs, id)
+		}
+		sort.Slice(targetIDs, func(i, j int) bool {
+			return targetIDs[i].String() < targetIDs[j].String()
+		})
+	}
+
+	type immediateTarget struct {
+		id       core.ModelID
+		fileName string
+		ch       chan struct{}
+	}
+
+	var immediate []immediateTarget
+	deferred := make([]string, 0)
+
+	for _, id := range targetIDs {
+		s, ok := p.slots[id]
+		if !ok {
+			continue
+		}
+		if s.inFlight > 0 {
+			s.pendingUnload = true
+			stopTimerLocked(s)
+			deferred = append(deferred, s.record.FileName)
+			continue
+		}
+		stopTimerLocked(s)
+		delete(p.slots, id)
+		ch := make(chan struct{})
+		p.unloading[id] = ch
+		immediate = append(immediate, immediateTarget{
+			id:       id,
+			fileName: s.record.FileName,
+			ch:       ch,
+		})
+	}
+	p.mu.Unlock()
+
+	unloaded := make([]string, 0, len(immediate))
+	var firstErr error
+	for _, tgt := range immediate {
+		err := p.loader.UnloadVoiceModel(tgt.id)
+		p.mu.Lock()
+		close(tgt.ch)
+		delete(p.unloading, tgt.id)
+		if err == nil {
+			p.explicitUnloads++
+			unloaded = append(unloaded, tgt.fileName)
+		} else if firstErr == nil {
+			firstErr = err
+		}
+		p.mu.Unlock()
+	}
+
+	if len(unloaded) > 0 {
+		_ = p.reclaimer.Purge()
+	}
+	rssAfter, _ := p.reclaimer.CurrentRSSMB()
+
+	res := UnloadResult{
+		Unloaded:    unloaded,
+		Deferred:    deferred,
+		RSSBeforeMB: rssBefore,
+		RSSAfterMB:  rssAfter,
+	}
+	if firstErr != nil {
+		return res, firstErr
+	}
+	return res, nil
+}
+
+// IsLoadedStyle reports whether the VVM owning styleID is currently loaded in the pool.
+func (p *Pool) IsLoadedStyle(styleID uint32) (bool, error) {
+	rec, ok := p.catalog.LookupStyle(styleID)
+	if !ok {
+		return false, fmt.Errorf("%w: %d", ErrStyleNotFound, styleID)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, loaded := p.slots[rec.ModelID]
+	return loaded, nil
+}
+
+// Status returns a snapshot of loaded VVM slots, remaining TTLs, RSS, and counters.
+func (p *Pool) Status() StatusSnapshot {
+	rss, _ := p.reclaimer.CurrentRSSMB()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	now := p.cfg.Clock.Now()
+	slotStatuses := make([]SlotStatus, 0, len(p.slots))
+	for _, s := range p.slots {
+		rem := max(0, s.expiresAt.Sub(now).Seconds())
+		if s.inFlight > 0 && !s.pendingUnload {
+			rem = p.slotIdleTTL(s).Seconds()
+		}
+		styleIDs := make([]uint32, len(s.record.StyleIDs))
+		copy(styleIDs, s.record.StyleIDs)
+
+		slotStatuses = append(slotStatuses, SlotStatus{
+			VVM:                 s.record.FileName,
+			ModelID:             s.record.ModelID.String(),
+			StyleIDs:            styleIDs,
+			InFlight:            s.inFlight,
+			Unclaimed:           s.unclaimed,
+			IsBurst:             s.isBurst,
+			MinDwellProtected:   now.Sub(s.loadedAt) < p.cfg.MinDwellTTL,
+			PendingUnload:       s.pendingUnload,
+			RemainingTTLSeconds: rem,
+			LoadedAt:            s.loadedAt.UTC().Format(time.RFC3339),
+		})
+	}
+
+	sort.Slice(slotStatuses, func(i, j int) bool {
+		return slotStatuses[i].VVM < slotStatuses[j].VVM
+	})
+
+	return StatusSnapshot{
+		LoadedSlots:     len(slotStatuses),
+		BaseSlots:       p.cfg.BaseSlots,
+		MaxSlots:        p.cfg.MaxSlots,
+		MaxRSSMB:        p.cfg.MaxRSSMB,
+		RSSMB:           rss,
+		Hits:            p.hits,
+		Loads:           p.loads,
+		Reloads:         p.reloads,
+		Evictions:       p.evictions,
+		ExplicitUnloads: p.explicitUnloads,
+		SkippedPoolBusy: p.skippedPoolBusy,
+		Slots:           slotStatuses,
+	}
+}
+
+// Close stops all TTL timers, unloads all loaded models, and purges allocator arenas.
+func (p *Pool) Close() error {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	ids := make([]core.ModelID, 0, len(p.slots))
+	for id, s := range p.slots {
+		stopTimerLocked(s)
+		delete(p.slots, id)
+		ids = append(ids, id)
+	}
+	p.mu.Unlock()
+
+	var firstErr error
+	for _, id := range ids {
+		if err := p.loader.UnloadVoiceModel(id); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if len(ids) > 0 {
+		_ = p.reclaimer.Purge()
+	}
+	return firstErr
+}
+
+func (p *Pool) slotIdleTTL(s *slot) time.Duration {
+	if s.unclaimed {
+		return p.cfg.UnclaimedPrewarmTTL
+	}
+	if s.isBurst {
+		return p.cfg.BurstIdleTTL
+	}
+	return p.cfg.BaseIdleTTL
+}
+
+func (p *Pool) touchCohortLocked(excludeID core.ModelID, now time.Time) {
+	for id, o := range p.slots {
+		if id == excludeID || o.pendingUnload || o.lastInferenceAt.IsZero() {
+			continue
+		}
+		if now.Sub(o.lastInferenceAt) > p.cfg.CohortWindow {
+			continue
+		}
+		if o.expiresAt.Sub(now) < p.cfg.CohortFloorTTL {
+			p.scheduleIdleTimerLocked(o, now, p.cfg.CohortFloorTTL)
+		}
+	}
+}
+
+func (p *Pool) scheduleIdleTimerLocked(s *slot, now time.Time, ttl time.Duration) {
+	stopTimerLocked(s)
+	s.timerGen++
+	gen := s.timerGen
+	s.expiresAt = now.Add(ttl)
+	modelID := s.record.ModelID
+	s.timer = p.cfg.Clock.AfterFunc(ttl, func() {
+		p.expireSlot(modelID, gen)
+	})
+}
+
+func stopTimerLocked(s *slot) {
+	s.timerGen++
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+}
+
+func (p *Pool) expireSlot(modelID core.ModelID, gen uint64) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	s, ok := p.slots[modelID]
+	if !ok || s.timerGen != gen || s.pendingUnload || s.inFlight > 0 {
+		p.mu.Unlock()
+		return
+	}
+	now := p.cfg.Clock.Now()
+	if now.Before(s.expiresAt) {
+		// Clock did not reach expiresAt (e.g. spurious timer); reschedule remaining TTL.
+		rem := s.expiresAt.Sub(now)
+		p.scheduleIdleTimerLocked(s, now, rem)
+		p.mu.Unlock()
+		return
+	}
+
+	s.timer = nil
+	delete(p.slots, modelID)
+	ch := make(chan struct{})
+	p.unloading[modelID] = ch
+	p.mu.Unlock()
+
+	err := p.loader.UnloadVoiceModel(modelID)
+	_ = p.reclaimer.Purge()
+
+	p.mu.Lock()
+	close(ch)
+	delete(p.unloading, modelID)
+	if err == nil {
+		p.evictions++
+	}
+	p.mu.Unlock()
+}

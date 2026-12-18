@@ -1,0 +1,134 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Install native dependencies for Linux CGO verification
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libopus-dev curl unzip
+
+          curl -fsSL "https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz" -o /tmp/ort.tgz
+          echo "0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb  /tmp/ort.tgz" | sha256sum -c -
+          mkdir -p /tmp/ort /tmp/core
+          tar -xzf /tmp/ort.tgz -C /tmp/ort
+          sudo cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
+
+          curl -fsSL "https://github.com/VOICEVOX/voicevox_core/releases/download/0.17.1/voicevox_core-linux-x64-0.17.1.zip" -o /tmp/core.zip
+          echo "844b49ce48040ecd85c8b2baaf75f77855277a0f92f6e87ea7ec45c820943323  /tmp/core.zip" | sha256sum -c -
+          unzip -q /tmp/core.zip -d /tmp/core
+          sudo cp /tmp/core/voicevox_core-linux-x64-0.17.1/include/voicevox_core.h /usr/local/include/voicevox_core.h
+          sudo cp -a /tmp/core/voicevox_core-linux-x64-0.17.1/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+          sudo ldconfig
+          rm -rf /tmp/ort.tgz /tmp/core.zip /tmp/ort /tmp/core
+
+      - name: Go vet & unit tests (CGO_ENABLED=1 + race, and CGO_ENABLED=0)
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test -v ./...
+          CGO_ENABLED=1 go vet ./...
+          CGO_ENABLED=1 go test -race -v ./...
+
+      - name: Release script tests
+        run: node --test .github/scripts/release.test.mjs
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build minimal image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: voicevox-go:smoke
+          build-args: |
+            VERSION=0.0.0-smoke
+            VVM_FILES=0.vvm
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: End-to-end runtime verification
+        run: |
+          set -euo pipefail
+          docker run -d --name vv-smoke -p 127.0.0.1:50021:50021 \
+            -e VV_CPU_NUM_THREADS=2 \
+            voicevox-go:smoke
+          trap 'docker logs vv-smoke || true; docker rm -f vv-smoke || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:50021/version >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          # 1. Version & Engine Manifest
+          curl -fsS http://127.0.0.1:50021/version | grep -q '0.0.0-smoke'
+          curl -fsS http://127.0.0.1:50021/engine_manifest | grep -q '"default_sampling_rate":24000'
+
+          # 2. Zero-RAM /speakers & initial /v1/status (0 loaded slots)
+          curl -fsS http://127.0.0.1:50021/speakers | grep -q '"ずんだもん"'
+          status_init=$(curl -fsS http://127.0.0.1:50021/v1/status)
+          echo "$status_init" | grep -q '"loaded_slots":0'
+
+          # 3. Prewarm unclaimed -> loaded
+          curl -fsS -X POST http://127.0.0.1:50021/v1/prewarm \
+            -H 'Content-Type: application/json' \
+            -d '{"style_ids":[3],"unclaimed":true}' | grep -q '"loaded"'
+
+          # 4. Surface B: /v1/tts (length_prefixed_opus & wav)
+          curl -fsS -X POST http://127.0.0.1:50021/v1/tts \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"こんにちは、ずんだもんなのだ。","style_id":3,"output_format":"length_prefixed_opus"}' \
+            -o /tmp/out.lpopus
+          test -s /tmp/out.lpopus
+
+          curl -fsS -X POST http://127.0.0.1:50021/v1/tts \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"テスト音声です。","style_id":3,"output_format":"wav"}' \
+            -o /tmp/out.wav
+          head -c 4 /tmp/out.wav | grep -q 'RIFF'
+
+          # 5. Surface A: /audio_query + /synthesis
+          curl -fsS -X POST "http://127.0.0.1:50021/audio_query?text=おはよう&speaker=3" -o /tmp/aq.json
+          curl -fsS -X POST "http://127.0.0.1:50021/synthesis?speaker=3" \
+            -H 'Content-Type: application/json' \
+            --data-binary @/tmp/aq.json \
+            -o /tmp/syn.wav
+          head -c 4 /tmp/syn.wav | grep -q 'RIFF'
+
+          # 6. Explicit unload -> loaded_slots returns to 0
+          curl -fsS -X POST http://127.0.0.1:50021/v1/unload \
+            -H 'Content-Type: application/json' \
+            -d '{"all":true}'
+          curl -fsS http://127.0.0.1:50021/v1/status | grep -q '"loaded_slots":0'

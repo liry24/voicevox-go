@@ -1,0 +1,433 @@
+package pool
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/liry24/voicevox-go/internal/catalog"
+	"github.com/liry24/voicevox-go/internal/core"
+)
+
+type fakeTimer struct {
+	clock  *fakeClock
+	fireAt time.Time
+	fn     func()
+	active bool
+}
+
+func (t *fakeTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	was := t.active
+	t.active = false
+	return was
+}
+
+type fakeClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*fakeTimer
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{now: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) AfterFunc(d time.Duration, f func()) Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{
+		clock:  c,
+		fireAt: c.now.Add(d),
+		fn:     f,
+		active: true,
+	}
+	c.timers = append(c.timers, t)
+	return t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	target := c.now
+	c.mu.Unlock()
+
+	// Fire due timers iteratively (timers may schedule new timers).
+	for {
+		var due []*fakeTimer
+		c.mu.Lock()
+		var remaining []*fakeTimer
+		for _, t := range c.timers {
+			if !t.active {
+				continue
+			}
+			if !t.fireAt.After(target) {
+				t.active = false
+				due = append(due, t)
+			} else {
+				remaining = append(remaining, t)
+			}
+		}
+		c.timers = remaining
+		c.mu.Unlock()
+
+		if len(due) == 0 {
+			return
+		}
+		for _, t := range due {
+			t.fn()
+		}
+	}
+}
+
+type fakeLoader struct {
+	mu          sync.Mutex
+	idByPath    map[string]core.ModelID
+	loaded      map[core.ModelID]bool
+	loadDelay   time.Duration
+	loadCalls   atomic.Int32
+	unloadCalls atomic.Int32
+}
+
+func newFakeLoader(idByPath map[string]core.ModelID) *fakeLoader {
+	return &fakeLoader{
+		idByPath: idByPath,
+		loaded:   make(map[core.ModelID]bool),
+	}
+}
+
+func (l *fakeLoader) LoadVoiceModel(path string) (core.ModelID, error) {
+	if l.loadDelay > 0 {
+		time.Sleep(l.loadDelay)
+	}
+	l.loadCalls.Add(1)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	id, ok := l.idByPath[path]
+	if !ok {
+		return core.ModelID{}, fmt.Errorf("unknown path %s", path)
+	}
+	l.loaded[id] = true
+	return id, nil
+}
+
+func (l *fakeLoader) UnloadVoiceModel(id core.ModelID) error {
+	l.unloadCalls.Add(1)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.loaded, id)
+	return nil
+}
+
+func (l *fakeLoader) IsLoaded(id core.ModelID) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.loaded[id]
+}
+
+type fakeReclaimer struct {
+	rssMB      atomic.Int64
+	purgeCalls atomic.Int32
+}
+
+func (r *fakeReclaimer) Purge() error {
+	r.purgeCalls.Add(1)
+	return nil
+}
+
+func (r *fakeReclaimer) DropPageCache(string) error { return nil }
+
+func (r *fakeReclaimer) CurrentRSSMB() (float64, error) {
+	return float64(r.rssMB.Load()), nil
+}
+
+func newTestCatalog(t *testing.T, count int) (*catalog.Catalog, map[string]core.ModelID) {
+	t.Helper()
+	dir := t.TempDir()
+	idByPath := make(map[string]core.ModelID)
+
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("%d.vvm", i)
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("vvm"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		id, _ := core.ParseModelID(fmt.Sprintf("00000000-0000-0000-0000-0000000000%02x", i+1))
+		idByPath[p] = id
+	}
+
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(path string) (core.ModelID, string, error) {
+		var idx int
+		fmt.Sscanf(filepath.Base(path), "%d.vvm", &idx)
+		id := idByPath[path]
+		metas := fmt.Sprintf(`[{"name":"Speaker%d","speaker_uuid":"uuid-%d","version":"0.17.0","styles":[{"id":%d,"name":"Normal","type":"talk"}]}]`, idx, idx, idx)
+		return id, metas, nil
+	}))
+	if err != nil {
+		t.Fatalf("ScanDir: %v", err)
+	}
+	return cat, idByPath
+}
+
+func TestPoolElasticBurstAndRSSSuppression(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 6)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	reclaimer.rssMB.Store(1000) // Below 2400 MB limit.
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+
+	// Load 3 base slots (styles 0, 1, 2).
+	for i := uint32(0); i < 3; i++ {
+		lease, err := p.Acquire(ctx, i)
+		if err != nil {
+			t.Fatalf("Acquire(%d): %v", i, err)
+		}
+		lease.Release()
+	}
+
+	// Expand to 4th and 5th burst slots (styles 3, 4).
+	for i := uint32(3); i < 5; i++ {
+		lease, err := p.Acquire(ctx, i)
+		if err != nil {
+			t.Fatalf("Acquire(%d): %v", i, err)
+		}
+		lease.Release()
+	}
+
+	st := p.Status()
+	if st.LoadedSlots != 5 {
+		t.Fatalf("LoadedSlots = %d, want 5", st.LoadedSlots)
+	}
+	if st.Evictions != 0 {
+		t.Fatalf("expected 0 evictions during burst, got %d", st.Evictions)
+	}
+
+	// Burst slot (4.vvm) should expire after BurstIdleTTL (240s), while base slots (0..2) remain until 300s!
+	clk.Advance(240 * time.Second)
+	st = p.Status()
+	if st.LoadedSlots != 3 {
+		t.Fatalf("expected 3 slots remaining after burst TTL 240s, got %d", st.LoadedSlots)
+	}
+	if reclaimer.purgeCalls.Load() != 2 {
+		t.Fatalf("expected 2 purges after 2 burst expirations, got %d", reclaimer.purgeCalls.Load())
+	}
+
+	// Now simulate high RSS (> 2400 MB): 4th distinct model MUST evict instead of bursting!
+	reclaimer.rssMB.Store(2500)
+	lease, err := p.Acquire(ctx, 5)
+	if err != nil {
+		t.Fatalf("Acquire(5) under high RSS: %v", err)
+	}
+	lease.Release()
+
+	st = p.Status()
+	if st.LoadedSlots != 3 {
+		t.Fatalf("expected burst suppression to keep 3 slots, got %d", st.LoadedSlots)
+	}
+	if st.Evictions != 3 {
+		t.Fatalf("expected 3 total evictions, got %d", st.Evictions)
+	}
+}
+
+func TestPoolMinDwellAndPrewarmSemantics(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 4)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	reclaimer.rssMB.Store(2500) // Force capacity 3 so 4th requires eviction.
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+	for i := uint32(0); i < 3; i++ {
+		lease, err := p.Acquire(ctx, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+	}
+
+	// Prewarm style 3 immediately while all 3 slots are within MinDwell (90s).
+	results, _, err := p.Prewarm(ctx, []uint32{3}, true)
+	if err != nil {
+		t.Fatalf("Prewarm: %v", err)
+	}
+	if len(results) != 1 || results[0].Status != "skipped_pool_busy" {
+		t.Fatalf("expected skipped_pool_busy during MinDwell, got %+v", results)
+	}
+
+	// Advance past MinDwell (90s); now Prewarm can evict oldest slot (0.vvm).
+	clk.Advance(91 * time.Second)
+	results, _, err = p.Prewarm(ctx, []uint32{3}, true)
+	if err != nil {
+		t.Fatalf("Prewarm after MinDwell: %v", err)
+	}
+	if results[0].Status != "loaded" || !results[0].Unclaimed {
+		t.Fatalf("expected loaded unclaimed, got %+v", results[0])
+	}
+
+	// Unclaimed prewarm slot expires after 90s if never inferred.
+	clk.Advance(90 * time.Second)
+	loaded, err := p.IsLoadedStyle(3)
+	if err != nil || loaded {
+		t.Fatalf("expected unclaimed prewarm slot to expire at 90s, loaded=%v err=%v", loaded, err)
+	}
+}
+
+func TestPoolCohortFloorTouch(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 2)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+
+	// Infer style 0 at t=0 -> expires at t=300s.
+	l0, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0.Release()
+
+	// Advance 240s: style 0 has 60s left (< 120s floor), lastInferenceAt is 240s ago (<= 10m cohort window).
+	clk.Advance(240 * time.Second)
+
+	// Infer style 1 -> style 0 should be floor-touched to 120s (t=360s)!
+	l1, err := p.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1.Release()
+
+	// Advance 70s (to t=310s): without floor touch, style 0 would have expired at 300s!
+	clk.Advance(70 * time.Second)
+	loaded, err := p.IsLoadedStyle(0)
+	if err != nil || !loaded {
+		t.Fatalf("expected style 0 to survive past 300s due to cohort floor touch, loaded=%v err=%v", loaded, err)
+	}
+
+	// Advance another 50s (to t=360s): style 0 expires now.
+	clk.Advance(50 * time.Second)
+	loaded, err = p.IsLoadedStyle(0)
+	if err != nil || loaded {
+		t.Fatalf("expected style 0 to expire at t=360s, loaded=%v", loaded)
+	}
+}
+
+func TestPoolSingleflightCoalescing(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 1)
+	loader := newFakeLoader(idByPath)
+	loader.loadDelay = 30 * time.Millisecond
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	const n = 10
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func() {
+			defer wg.Done()
+			lease, err := p.Acquire(context.Background(), 0)
+			if err != nil {
+				t.Errorf("Acquire: %v", err)
+				return
+			}
+			lease.Release()
+		}()
+	}
+	wg.Wait()
+
+	if calls := loader.loadCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 LoadVoiceModel call via singleflight, got %d", calls)
+	}
+}
+
+func TestPoolExplicitAndDeferredUnload(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 2)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+	l0, err := p.Acquire(ctx, 0) // held active
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1, err := p.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1.Release() // idle
+
+	res, err := p.Unload(true, nil)
+	if err != nil {
+		t.Fatalf("Unload(all): %v", err)
+	}
+	if len(res.Unloaded) != 1 || res.Unloaded[0] != "1.vvm" {
+		t.Fatalf("expected 1.vvm unloaded immediately, got %+v", res.Unloaded)
+	}
+	if len(res.Deferred) != 1 || res.Deferred[0] != "0.vvm" {
+		t.Fatalf("expected 0.vvm deferred while in-flight, got %+v", res.Deferred)
+	}
+	if reclaimer.purgeCalls.Load() != 1 {
+		t.Fatalf("expected 1 purge after immediate unload, got %d", reclaimer.purgeCalls.Load())
+	}
+
+	// Releasing l0 should automatically unload 0.vvm and purge.
+	l0.Release()
+	loaded0, _ := p.IsLoadedStyle(0)
+	if loaded0 {
+		t.Fatal("expected 0.vvm to be unloaded immediately on lease release")
+	}
+	if reclaimer.purgeCalls.Load() != 2 {
+		t.Fatalf("expected 2nd purge on deferred unload release, got %d", reclaimer.purgeCalls.Load())
+	}
+
+	// Re-acquiring style 0 should increment Reloads (not Loads).
+	l0Again, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0Again.Release()
+	st := p.Status()
+	if st.Loads != 2 || st.Reloads != 1 {
+		t.Fatalf("expected loads=2 reloads=1, got loads=%d reloads=%d", st.Loads, st.Reloads)
+	}
+}

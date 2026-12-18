@@ -1,0 +1,77 @@
+package main
+
+import (
+	"log/slog"
+	"testing"
+	"time"
+)
+
+func TestLoadConfigDefaults(t *testing.T) {
+	cfg, err := LoadConfig(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("LoadConfig defaults: %v", err)
+	}
+	if cfg.Host != "" || cfg.Port != "50021" || cfg.CPUNumThreads != 2 {
+		t.Fatalf("unexpected network/thread defaults: %+v", cfg)
+	}
+	if cfg.BaseSlots != 3 || cfg.MaxSlots != 5 || cfg.MaxRSSMB != 2400 {
+		t.Fatalf("unexpected pool defaults: %+v", cfg)
+	}
+	if cfg.BaseIdleTTL != 300*time.Second || cfg.BurstIdleTTL != 240*time.Second ||
+		cfg.MinDwellTTL != 90*time.Second || cfg.UnclaimedPrewarmTTL != 90*time.Second {
+		t.Fatalf("unexpected TTL defaults: %+v", cfg)
+	}
+}
+
+func TestLoadConfigOverridesAndDurationFormats(t *testing.T) {
+	env := map[string]string{
+		"VV_HOST":                  "127.0.0.1",
+		"VV_PORT":                  "8080",
+		"VV_API_KEY":               "my-secret",
+		"VV_CPU_NUM_THREADS":       "4",
+		"VV_BASE_SLOTS":            "2",
+		"VV_MAX_SLOTS":             "4",
+		"VV_BASE_IDLE_TTL":         "180",
+		"VV_BURST_IDLE_TTL":        "2m",
+		"VV_MIN_DWELL_TTL":         "0s",
+		"VV_UNCLAIMED_PREWARM_TTL": "45s",
+		"VV_MAX_RSS_MB":            "0",
+		"VV_MAX_CHUNK_RUNES":       "90",
+		"VV_LOG_LEVEL":             "debug",
+	}
+
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig overrides: %v", err)
+	}
+	if cfg.Host != "127.0.0.1" || cfg.Port != "8080" || cfg.APIKey != "my-secret" {
+		t.Fatalf("unexpected server overrides: %+v", cfg)
+	}
+	if cfg.CPUNumThreads != 4 || cfg.BaseSlots != 2 || cfg.MaxSlots != 4 || cfg.MaxChunkRunes != 90 {
+		t.Fatalf("unexpected numeric overrides: %+v", cfg)
+	}
+	if cfg.BaseIdleTTL != 180*time.Second || cfg.BurstIdleTTL != 2*time.Minute ||
+		cfg.MinDwellTTL != -1 || cfg.UnclaimedPrewarmTTL != 45*time.Second || cfg.MaxRSSMB != -1 {
+		t.Fatalf("unexpected TTL/RSS overrides: %+v", cfg)
+	}
+	if cfg.LogLevel != slog.LevelDebug {
+		t.Fatalf("expected debug log level, got %v", cfg.LogLevel)
+	}
+}
+
+func TestLoadConfigValidationErrors(t *testing.T) {
+	badCases := []map[string]string{
+		{"VV_CPU_NUM_THREADS": "0"},
+		{"VV_PORT": "99999"},
+		{"VV_BASE_SLOTS": "4", "VV_MAX_SLOTS": "2"},
+		{"VV_BASE_IDLE_TTL": "0s"},
+		{"VV_BASE_IDLE_TTL": "invalid"},
+		{"VV_LOG_LEVEL": "verbose"},
+	}
+
+	for _, env := range badCases {
+		if _, err := LoadConfig(func(k string) string { return env[k] }); err == nil {
+			t.Fatalf("expected validation error for %v", env)
+		}
+	}
+}

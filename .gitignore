@@ -1,0 +1,22 @@
+# Binaries & build artifacts
+/voicevox-go
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.test
+*.out
+coverage.out
+
+# Downloaded VOICEVOX runtime artifacts & models
+*.vvm
+*.tgz
+*.zip
+open_jtalk_dic_utf_8-*
+
+# Local env & IDE
+.env
+.env.*
+.DS_Store
+Thumbs.db
