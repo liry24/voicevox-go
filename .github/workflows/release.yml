@@ -136,9 +136,12 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           flavor: |
             latest=false
+          labels: |
+            org.opencontainers.image.licenses=LicenseRef-VOICEVOX-Composite
           tags: |
-            type=semver,pattern={{version}}-${{ matrix.variant }}
-            type=semver,pattern={{version}},enable=${{ matrix.variant == 'minimal' }}
+            type=semver,pattern={{version}}-${{ matrix.variant }},enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern={{version}},enable=${{ matrix.variant == 'minimal' && !contains(github.ref_name, '-') }}
+            type=raw,value=${{ github.ref_name }}-${{ matrix.variant }},enable=${{ contains(github.ref_name, '-') }}
             type=raw,value=${{ matrix.variant }},enable=${{ !contains(github.ref_name, '-') }}
             type=raw,value=latest,enable=${{ matrix.variant == 'minimal' && !contains(github.ref_name, '-') }}
 
