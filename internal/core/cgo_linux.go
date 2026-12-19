@@ -141,7 +141,8 @@ func (s *Synthesizer) Version() string {
 	return C.GoString(C.voicevox_get_version())
 }
 
-// LoadVoiceModel loads a .vvm file into the synthesizer under an exclusive write lock,
+// LoadVoiceModel loads a .vvm file into the synthesizer under a shared read lock
+// (voicevox_core builds ONNX sessions outside its internal mutex and synchronizes map insertion),
 // immediately closes its file handle, and drops its OS page cache.
 func (s *Synthesizer) LoadVoiceModel(path string) (ModelID, error) {
 	var id ModelID
@@ -161,15 +162,15 @@ func (s *Synthesizer) LoadVoiceModel(path string) (ModelID, error) {
 
 	C.vv_model_file_id(model, (*C.uint8_t)(unsafe.Pointer(&id[0])))
 
-	s.synthMu.Lock()
+	s.synthMu.RLock()
 	if s.closed {
-		s.synthMu.Unlock()
+		s.synthMu.RUnlock()
 		return id, ErrClosed
 	}
 	opts := C.voicevox_make_default_load_voice_model_options()
 	opts.on_existing = C.VOICEVOX_ON_EXISTING_VOICE_MODEL_ID_SKIP
 	rc := C.voicevox_synthesizer_load_voice_model(s.synth, model, opts)
-	s.synthMu.Unlock()
+	s.synthMu.RUnlock()
 
 	// Close the .vvm FD immediately after loading weights, then drop page cache.
 	C.voicevox_voice_model_file_delete(model)

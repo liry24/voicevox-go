@@ -35,9 +35,21 @@ docker build --build-arg VVM_FILES="0.vvm 1.vvm 3.vvm" -t voicevox-go:custom .
 | `POST /v1/unload` | Immediate unload + `jemalloc` `arena.4096.purge` |
 | `GET /v1/status` | Loaded VVM slots, remaining TTLs, active `allocator` (`jemalloc` / `glibc` / `go`), RSS (MB), hit/reload counters |
 
+## CLI Flags
+
+- `--dump-speakers`: Prints `/speakers`-compatible JSON built from `VV_MODELS_DIR` and `VV_LAZY_VVM_TIER` to `stdout` without initializing ONNX Runtime or starting the HTTP server, then exits `0`.
+
 ## Environment Variables
 
 - `VV_HOST` (default `""`), `VV_PORT` (falls back to `PORT`, default `50021`), `VV_API_KEY` (optional Bearer token)
+- `VV_UNIX_SOCKET` (default `""`, absolute path `<= 100` bytes; enables `flock`-guarded UNIX domain socket listener instead of TCP)
+- `VV_UNIX_SOCKET_MODE` (octal default `"0600"`, range `0001`–`0777`)
+- `VV_WATCH_STDIN` (default `false`; gracefully drains on `stdin` EOF)
+- `VV_IDLE_EXIT_TTL` (default `0`; gracefully drains when HTTP requests, loaded VVMs, and loads/waiters stay at `0` for this duration)
+- `VV_ALLOW_EXIT_ON_UNLOAD` (defaults to `true` when `VV_UNIX_SOCKET` or `VV_IDLE_EXIT_TTL` is enabled, else `false`; enables `POST /v1/unload` `{"all":true,"exit_when_idle":true}`)
+- `VV_LAZY_VVM_TIER` (default `""`; `"commercial"` for the 19 commercial-allowed VVMs or `"full"` for `0.vvm`–`25.vvm`)
+- `VV_LAZY_CACHE_DIR` (default `"/var/cache/voicevox/models"`), `VV_LAZY_CACHE_MAX_MB` (default `512`, `>= 64`), `VV_VVM_BASE_URL` (default `https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1`)
+- `VV_ACQUIRE_WAIT_TIMEOUT` (default `"2s"`, `"0"` disables waiting before returning `429 pool_exhausted`)
 - `VV_CPU_NUM_THREADS` (default `2`), `VV_MAX_CHUNK_RUNES` (default `95`), `VV_MAX_TEXT_RUNES` (default `1000`), `VV_MAX_AUDIO_QUERY_RUNES` (defaults to `VV_MAX_CHUNK_RUNES`)
 - `VV_BASE_SLOTS` (`3`), `VV_MAX_SLOTS` (`5`), `VV_MAX_RSS_MB` (`2400`)
 - `VV_BASE_IDLE_TTL` (`300s`), `VV_BURST_IDLE_TTL` (`240s`), `VV_MIN_DWELL_TTL` (`90s`), `VV_UNCLAIMED_PREWARM_TTL` (`90s`)

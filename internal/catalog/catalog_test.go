@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/liry24/voicevox-go/internal/core"
@@ -143,5 +144,134 @@ func TestScanDirMergesAndSortsSpeakers(t *testing.T) {
 
 	if _, ok := cat.SpeakerByUUID("7ffcb7ce-00ec-4bdc-82cd-45a8889e43ff"); !ok {
 		t.Fatal("expected SpeakerByUUID to find 四国めたん")
+	}
+	if got := cat.StyleType(3); got != "streaming_talk" {
+		t.Fatalf("StyleType(3) = %q, want streaming_talk", got)
+	}
+	if got := cat.StyleType(22); got != "talk" {
+		t.Fatalf("StyleType(22) = %q, want talk", got)
+	}
+	if got := cat.StyleType(99999); got != "" {
+		t.Fatalf("StyleType(99999) = %q, want empty", got)
+	}
+}
+
+func TestEmbeddedManifestMatchesChecksums(t *testing.T) {
+	m := EmbeddedManifest()
+	if m.Version != "0.17.1" {
+		t.Fatalf("Version = %q, want 0.17.1", m.Version)
+	}
+	if len(m.Entries) != 26 {
+		t.Fatalf("len(Entries) = %d, want 26", len(m.Entries))
+	}
+
+	checksumData, err := os.ReadFile(filepath.Join("..", "..", "checksums", "vvm-0.17.1.sha256"))
+	if err != nil {
+		t.Fatalf("read checksums file: %v", err)
+	}
+	wantSHA := make(map[string]string)
+	for _, line := range strings.Split(string(checksumData), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 {
+			wantSHA[fields[1]] = strings.ToLower(fields[0])
+		}
+	}
+
+	restricted := map[string]bool{
+		"6.vvm": true, "7.vvm": true, "15.vvm": true, "16.vvm": true,
+		"17.vvm": true, "18.vvm": true, "20.vvm": true,
+	}
+
+	commercialCount := 0
+	for _, e := range m.Entries {
+		if want, ok := wantSHA[e.FileName]; !ok || e.SHA256 != want {
+			t.Fatalf("%s sha256 = %q, want %q", e.FileName, e.SHA256, want)
+		}
+		if e.SizeBytes <= 0 {
+			t.Fatalf("%s size_bytes = %d, want > 0", e.FileName, e.SizeBytes)
+		}
+		if _, err := core.ParseModelID(e.ModelID); err != nil {
+			t.Fatalf("%s invalid model_id %q: %v", e.FileName, e.ModelID, err)
+		}
+		if e.CommercialAllowed == restricted[e.FileName] {
+			t.Fatalf("%s commercial_allowed = %v, restricted = %v", e.FileName, e.CommercialAllowed, restricted[e.FileName])
+		}
+		if e.CommercialAllowed {
+			commercialCount++
+		}
+		if len(e.Speakers) == 0 {
+			t.Fatalf("%s has no speakers", e.FileName)
+		}
+	}
+	if commercialCount != 19 {
+		t.Fatalf("commercialCount = %d, want 19", commercialCount)
+	}
+}
+
+func TestBuildUsesManifestAndInspectsOnlyCustom(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "0.vvm"), []byte("dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "custom.vvm"), []byte("custom"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var inspected []string
+	customID, _ := core.ParseModelID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+	inspector := InspectorFunc(func(path string) (core.ModelID, string, error) {
+		inspected = append(inspected, filepath.Base(path))
+		return customID, `[{"name":"Custom","speaker_uuid":"custom-uuid","version":"1.0.0","styles":[{"id":999,"name":"Normal","type":"talk"}]}]`, nil
+	})
+
+	cat, err := Build(BuildOptions{
+		ModelsDir: dir,
+		Tier:      TierCommercial,
+		Inspector: inspector,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(inspected) != 1 || inspected[0] != "custom.vvm" {
+		t.Fatalf("inspected = %v, want [custom.vvm]", inspected)
+	}
+	// 19 commercial manifest VVMs + 1 custom VVM.
+	if cat.VVMCount() != 20 {
+		t.Fatalf("VVMCount = %d, want 20", cat.VVMCount())
+	}
+
+	rec0, ok := cat.LookupStyle(3)
+	if !ok || !rec0.LocalPinned || rec0.FileName != "0.vvm" || rec0.FilePath == "" {
+		t.Fatalf("expected 0.vvm pinned local, got (%+v, %v)", rec0, ok)
+	}
+	recCustom, ok := cat.LookupStyle(999)
+	if !ok || !recCustom.LocalPinned || recCustom.FileName != "custom.vvm" {
+		t.Fatalf("expected custom.vvm pinned local, got (%+v, %v)", recCustom, ok)
+	}
+	// Ensure a non-local commercial VVM is present and unpinned.
+	foundUnpinned := false
+	for _, rec := range cat.VVMs() {
+		if rec.FileName == "1.vvm" {
+			foundUnpinned = !rec.LocalPinned && rec.FilePath == ""
+		}
+		if rec.FileName == "6.vvm" {
+			t.Fatal("restricted 6.vvm must not appear in commercial tier")
+		}
+	}
+	if !foundUnpinned {
+		t.Fatal("expected 1.vvm as unpinned manifest entry in commercial tier")
+	}
+
+	// Missing ModelsDir succeeds when tier is set and fails when tier is empty.
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	catFull, err := Build(BuildOptions{ModelsDir: missingDir, Tier: TierFull})
+	if err != nil {
+		t.Fatalf("Build(missing, full): %v", err)
+	}
+	if catFull.VVMCount() != 26 {
+		t.Fatalf("full VVMCount = %d, want 26", catFull.VVMCount())
+	}
+	if _, err := Build(BuildOptions{ModelsDir: missingDir, Tier: TierNone}); err == nil {
+		t.Fatal("expected error for missing ModelsDir when Tier is empty")
 	}
 }

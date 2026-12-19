@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,39 +50,42 @@ type Speaker struct {
 	order             *uint32
 }
 
-// VVMRecord describes a scanned .vvm archive on disk and the styles it contains.
+// VVMRecord describes a cataloged .vvm archive and the styles it contains.
 type VVMRecord struct {
-	ModelID  core.ModelID
-	FilePath string
-	FileName string
-	StyleIDs []uint32
+	ModelID           core.ModelID
+	FilePath          string
+	FileName          string
+	StyleIDs          []uint32
+	SHA256            string
+	SizeBytes         int64
+	CommercialAllowed bool
+	LocalPinned       bool
 }
 
-// Catalog holds the zero-RAM startup speaker metadata index and style-to-VVM reverse lookup table.
+// BuildOptions configures catalog construction from local files and an optional manifest tier.
+type BuildOptions struct {
+	ModelsDir string
+	Tier      string
+	Inspector Inspector
+	Manifest  *Manifest
+}
+
+// Catalog holds the immutable startup speaker metadata index and style-to-VVM reverse lookup table.
 type Catalog struct {
 	speakers     []Speaker
 	speakerIndex map[string]Speaker
 	vvmByStyle   map[uint32]VVMRecord
 	vvmByModel   map[core.ModelID]VVMRecord
+	styleTypes   map[uint32]string
 	vvms         []VVMRecord
 }
 
-type rawStyleMeta struct {
-	ID    uint32  `json:"id"`
-	Name  string  `json:"name"`
-	Type  string  `json:"type"`
-	Order *uint32 `json:"order"`
+type catalogSourceItem struct {
+	record   VVMRecord
+	speakers []RawCharacterMeta
 }
 
-type rawCharacterMeta struct {
-	Name        string         `json:"name"`
-	SpeakerUUID string         `json:"speaker_uuid"`
-	Version     string         `json:"version"`
-	Order       *uint32        `json:"order"`
-	Styles      []rawStyleMeta `json:"styles"`
-}
-
-// ScanDir scans all .vvm files in dir using inspector and builds a Catalog.
+// ScanDir scans all .vvm files in dir using inspector and builds an immutable Catalog.
 func ScanDir(dir string, inspector Inspector) (*Catalog, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -99,53 +103,182 @@ func ScanDir(dir string, inspector Inspector) (*Catalog, error) {
 	}
 	sortVVMNames(fileNames)
 
+	items := make([]catalogSourceItem, 0, len(fileNames))
+	for _, name := range fileNames {
+		fullPath := filepath.Join(dir, name)
+		item, err := inspectLocalVVM(fullPath, name, inspector)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return buildCatalog(items), nil
+}
+
+// Build constructs an immutable Catalog from ModelsDir and an optional lazy VVM tier.
+// Known filenames matching the manifest use pre-extracted metadata without invoking Inspector.
+func Build(opts BuildOptions) (*Catalog, error) {
+	tier, err := ValidateTier(opts.Tier)
+	if err != nil {
+		return nil, err
+	}
+
+	manifest := opts.Manifest
+	if manifest == nil {
+		manifest = EmbeddedManifest()
+	}
+	manifestByName := make(map[string]ManifestEntry, len(manifest.Entries))
+	for _, e := range manifest.Entries {
+		manifestByName[e.FileName] = e
+	}
+
+	var items []catalogSourceItem
+	localFiles := make(map[string]struct{})
+
+	if opts.ModelsDir != "" {
+		entries, err := os.ReadDir(opts.ModelsDir)
+		if err != nil {
+			if !(errors.Is(err, os.ErrNotExist) && tier != TierNone) {
+				return nil, fmt.Errorf("read models directory %q: %w", opts.ModelsDir, err)
+			}
+		} else {
+			var fileNames []string
+			for _, entry := range entries {
+				if entry.IsDir() {
+					continue
+				}
+				if strings.EqualFold(filepath.Ext(entry.Name()), ".vvm") {
+					fileNames = append(fileNames, entry.Name())
+				}
+			}
+			sortVVMNames(fileNames)
+
+			for _, name := range fileNames {
+				fullPath := filepath.Join(opts.ModelsDir, name)
+				localFiles[name] = struct{}{}
+
+				if me, ok := manifestByName[name]; ok {
+					modelID, err := core.ParseModelID(me.ModelID)
+					if err != nil {
+						return nil, fmt.Errorf("parse manifest model_id for %s: %w", name, err)
+					}
+					items = append(items, catalogSourceItem{
+						record: VVMRecord{
+							ModelID:           modelID,
+							FilePath:          fullPath,
+							FileName:          name,
+							SHA256:            strings.ToLower(me.SHA256),
+							SizeBytes:         me.SizeBytes,
+							CommercialAllowed: me.CommercialAllowed,
+							LocalPinned:       true,
+						},
+						speakers: me.Speakers,
+					})
+					continue
+				}
+
+				item, err := inspectLocalVVM(fullPath, name, opts.Inspector)
+				if err != nil {
+					return nil, err
+				}
+				items = append(items, item)
+			}
+		}
+	}
+
+	if tier != TierNone {
+		for _, me := range manifest.Entries {
+			if tier == TierCommercial && !me.CommercialAllowed {
+				continue
+			}
+			if _, exists := localFiles[me.FileName]; exists {
+				continue
+			}
+			modelID, err := core.ParseModelID(me.ModelID)
+			if err != nil {
+				return nil, fmt.Errorf("parse manifest model_id for %s: %w", me.FileName, err)
+			}
+			items = append(items, catalogSourceItem{
+				record: VVMRecord{
+					ModelID:           modelID,
+					FilePath:          "",
+					FileName:          me.FileName,
+					SHA256:            strings.ToLower(me.SHA256),
+					SizeBytes:         me.SizeBytes,
+					CommercialAllowed: me.CommercialAllowed,
+					LocalPinned:       false,
+				},
+				speakers: me.Speakers,
+			})
+		}
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		return vvmNameLess(items[i].record.FileName, items[j].record.FileName)
+	})
+	return buildCatalog(items), nil
+}
+
+func inspectLocalVVM(fullPath, name string, inspector Inspector) (catalogSourceItem, error) {
+	if inspector == nil {
+		return catalogSourceItem{}, fmt.Errorf("inspect %s: no inspector configured for custom VVM", fullPath)
+	}
+	modelID, metasJSON, err := inspector.InspectVoiceModelFile(fullPath)
+	if err != nil {
+		return catalogSourceItem{}, fmt.Errorf("inspect %s: %w", fullPath, err)
+	}
+	var chars []RawCharacterMeta
+	if err := json.Unmarshal([]byte(metasJSON), &chars); err != nil {
+		return catalogSourceItem{}, fmt.Errorf("parse metas JSON in %s: %w", fullPath, err)
+	}
+	return catalogSourceItem{
+		record: VVMRecord{
+			ModelID:     modelID,
+			FilePath:    fullPath,
+			FileName:    name,
+			LocalPinned: true,
+		},
+		speakers: chars,
+	}, nil
+}
+
+func buildCatalog(items []catalogSourceItem) *Catalog {
 	cat := &Catalog{
 		speakers:     make([]Speaker, 0),
 		speakerIndex: make(map[string]Speaker),
 		vvmByStyle:   make(map[uint32]VVMRecord),
 		vvmByModel:   make(map[core.ModelID]VVMRecord),
-		vvms:         make([]VVMRecord, 0, len(fileNames)),
+		styleTypes:   make(map[uint32]string),
+		vvms:         make([]VVMRecord, 0, len(items)),
 	}
 
 	mergedSpeakers := make(map[string]*Speaker)
 	var speakerOrder []string
 
-	for _, name := range fileNames {
-		fullPath := filepath.Join(dir, name)
-		modelID, metasJSON, err := inspector.InspectVoiceModelFile(fullPath)
-		if err != nil {
-			return nil, fmt.Errorf("inspect %s: %w", fullPath, err)
-		}
-
-		var chars []rawCharacterMeta
-		if err := json.Unmarshal([]byte(metasJSON), &chars); err != nil {
-			return nil, fmt.Errorf("parse metas JSON in %s: %w", fullPath, err)
-		}
-
-		rec := VVMRecord{
-			ModelID:  modelID,
-			FilePath: fullPath,
-			FileName: name,
-		}
-		for _, ch := range chars {
+	for _, item := range items {
+		rec := item.record
+		styleIDs := make([]uint32, 0)
+		for _, ch := range item.speakers {
 			for _, st := range ch.Styles {
-				rec.StyleIDs = append(rec.StyleIDs, st.ID)
+				styleIDs = append(styleIDs, st.ID)
 			}
 		}
+		rec.StyleIDs = styleIDs
 
 		cat.vvms = append(cat.vvms, rec)
-		cat.vvmByModel[modelID] = rec
+		cat.vvmByModel[rec.ModelID] = rec
 
-		for _, ch := range chars {
+		for _, ch := range item.speakers {
 			for _, st := range ch.Styles {
-				if _, exists := cat.vvmByStyle[st.ID]; !exists {
-					cat.vvmByStyle[st.ID] = rec
-				}
-
 				styleType := st.Type
 				if styleType == "" {
 					styleType = "talk"
 				}
+				if _, exists := cat.vvmByStyle[st.ID]; !exists {
+					cat.vvmByStyle[st.ID] = rec
+					cat.styleTypes[st.ID] = styleType
+				}
+
 				if !isTalkStyleType(styleType) {
 					continue
 				}
@@ -193,7 +326,7 @@ func ScanDir(dir string, inspector Inspector) (*Catalog, error) {
 	for _, sp := range speakers {
 		cat.speakerIndex[sp.SpeakerUUID] = sp
 	}
-	return cat, nil
+	return cat
 }
 
 // Speakers returns a copy of the merged talk speaker list sorted by metadata order.
@@ -224,6 +357,11 @@ func (c *Catalog) SpeakerByUUID(uuid string) (Speaker, bool) {
 func (c *Catalog) LookupStyle(styleID uint32) (VVMRecord, bool) {
 	rec, ok := c.vvmByStyle[styleID]
 	return rec, ok
+}
+
+// StyleType returns the style type (e.g. "streaming_talk" or "talk"), or "" if unknown.
+func (c *Catalog) StyleType(styleID uint32) string {
+	return c.styleTypes[styleID]
 }
 
 // LookupModel resolves a ModelID to its VVMRecord.
@@ -268,19 +406,23 @@ func orderLess(a, b *uint32) bool {
 
 func sortVVMNames(names []string) {
 	sort.Slice(names, func(i, j int) bool {
-		si := strings.TrimSuffix(names[i], filepath.Ext(names[i]))
-		sj := strings.TrimSuffix(names[j], filepath.Ext(names[j]))
-		ni, erri := strconv.Atoi(si)
-		nj, errj := strconv.Atoi(sj)
-		if erri == nil && errj == nil && ni != nj {
-			return ni < nj
-		}
-		if erri == nil && errj != nil {
-			return true
-		}
-		if erri != nil && errj == nil {
-			return false
-		}
-		return names[i] < names[j]
+		return vvmNameLess(names[i], names[j])
 	})
+}
+
+func vvmNameLess(a, b string) bool {
+	sa := strings.TrimSuffix(a, filepath.Ext(a))
+	sb := strings.TrimSuffix(b, filepath.Ext(b))
+	na, erra := strconv.Atoi(sa)
+	nb, errb := strconv.Atoi(sb)
+	if erra == nil && errb == nil && na != nb {
+		return na < nb
+	}
+	if erra == nil && errb != nil {
+		return true
+	}
+	if erra != nil && errb == nil {
+		return false
+	}
+	return a < b
 }
