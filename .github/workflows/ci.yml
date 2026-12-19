@@ -146,6 +146,36 @@ jobs:
             -d '{"all":true}'
           curl -fsS http://127.0.0.1:50021/v1/status | grep -q '"loaded_slots":0'
 
+          # 7. --dump-speakers without loading ONNX Runtime
+          dump_min=$(docker run --rm voicevox-go:smoke --dump-speakers)
+          echo "$dump_min" | jq -e 'length == 4 and any(.[]; .name == "ずんだもん")'
+          dump_comm=$(docker run --rm -e VV_LAZY_VVM_TIER=commercial voicevox-go:smoke --dump-speakers)
+          echo "$dump_comm" | jq -e 'length > 4'
+
+          # 8. UNIX Domain Socket + exit_when_idle graceful shutdown + socket removal
+          sock_dir=$(mktemp -d)
+          chmod 0777 "$sock_dir"
+          trap 'docker logs vv-smoke || true; docker rm -f vv-smoke vv-unix || true; rm -rf "$sock_dir"' EXIT
+          docker run -d --name vv-unix \
+            -v "${sock_dir}:/sock" \
+            -e VV_UNIX_SOCKET=/sock/vv.sock \
+            -e VV_UNIX_SOCKET_MODE=0666 \
+            voicevox-go:smoke
+
+          for i in $(seq 1 30); do
+            if curl -fsS --unix-socket "${sock_dir}/vv.sock" http://localhost/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS --unix-socket "${sock_dir}/vv.sock" http://localhost/health | grep -q '"status":"ok"'
+          curl -fsS --unix-socket "${sock_dir}/vv.sock" -X POST http://localhost/v1/unload \
+            -H 'Content-Type: application/json' \
+            -d '{"all":true,"exit_when_idle":true}' | grep -q '"exiting":true'
+          exit_code=$(docker wait vv-unix)
+          test "$exit_code" -eq 0
+          test ! -e "${sock_dir}/vv.sock"
+
   ci-ok:
     if: always()
     needs: [test, docker-smoke]

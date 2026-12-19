@@ -748,3 +748,170 @@ func TestPoolCloseWaitsForInFlightUnload(t *testing.T) {
 		t.Fatalf("expected exactly 1 UnloadVoiceModel call (no double-unload), got %d", calls)
 	}
 }
+
+func TestPoolAcquireWaitQueueTimeoutAndCancel(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 2)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+
+	cfg := DefaultConfig()
+	cfg.BaseSlots = 1
+	cfg.MaxSlots = 1
+	cfg.AcquireWaitTimeout = 120 * time.Millisecond
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	// Hold slot 0 busy.
+	l0, err := p.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Waiter wakes immediately when l0 is released.
+	woke := make(chan error, 1)
+	go func() {
+		l1, err := p.Acquire(context.Background(), 1)
+		if err == nil {
+			l1.Release()
+		}
+		woke <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	l0.Release()
+	select {
+	case err := <-woke:
+		if err != nil {
+			t.Fatalf("waiter should succeed after releaseLease, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter did not wake after releaseLease")
+	}
+
+	// Hold slot 1 busy for timeout and cancel tests.
+	l1, err := p.Acquire(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Release()
+
+	// 2. Pure saturation returns ErrPoolExhausted after AcquireWaitTimeout.
+	start := time.Now()
+	if _, err := p.Acquire(context.Background(), 0); !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("expected ErrPoolExhausted, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 80*time.Millisecond {
+		t.Fatalf("expected wait before ErrPoolExhausted, returned in %v", elapsed)
+	}
+
+	// 3. Caller cancellation returns ctx.Err() instead of ErrPoolExhausted.
+	ctxCancel, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := p.Acquire(ctxCancel, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+
+	// 4. Negative AcquireWaitTimeout disables waiting completely.
+	cfgNoWait := cfg
+	cfgNoWait.AcquireWaitTimeout = -1
+	pNoWait := New(cat, newFakeLoader(idByPath), reclaimer, cfgNoWait)
+	defer pNoWait.Close()
+	held, err := pNoWait.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	start = time.Now()
+	if _, err := pNoWait.Acquire(context.Background(), 1); !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("expected immediate ErrPoolExhausted, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("expected immediate return without waiting, took %v", elapsed)
+	}
+}
+
+type fakeResolver struct {
+	mu          sync.Mutex
+	paths       map[core.ModelID]string
+	unloaded    []core.ModelID
+	resolveSeen context.Context
+}
+
+func (r *fakeResolver) ResolvePath(ctx context.Context, id core.ModelID) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resolveSeen = ctx
+	p, ok := r.paths[id]
+	if !ok {
+		return "", fmt.Errorf("no path for %s", id.String())
+	}
+	return p, nil
+}
+
+func (r *fakeResolver) OnModelUnloaded(id core.ModelID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.unloaded = append(r.unloaded, id)
+}
+
+func TestPoolIdleStateAndResolverHooks(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 1)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+
+	resolver := &fakeResolver{paths: make(map[core.ModelID]string)}
+	var model0 core.ModelID
+	for path, id := range idByPath {
+		resolver.paths[id] = path
+		model0 = id
+	}
+
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	cfg.PathResolver = resolver
+	cfg.BaseContext = baseCtx
+	p := New(cat, loader, reclaimer, cfg)
+
+	if idle, _ := p.IdleState(); !idle {
+		t.Fatal("expected new pool to start idle")
+	}
+
+	clk.Advance(10 * time.Second)
+	lease, err := p.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("Acquire with resolver: %v", err)
+	}
+	if resolver.resolveSeen != baseCtx {
+		t.Fatal("expected ResolvePath to receive BaseContext rather than caller ctx")
+	}
+	if !p.IsModelActive(model0) {
+		t.Fatal("expected model0 active while loaded")
+	}
+	if p.IsIdle() {
+		t.Fatal("expected pool non-idle while model0 loaded")
+	}
+	lease.Release()
+
+	clk.Advance(20 * time.Second)
+	if _, err := p.UnloadAll(); err != nil {
+		t.Fatalf("UnloadAll: %v", err)
+	}
+	idle, lastIdle := p.IdleState()
+	if !idle || !lastIdle.Equal(clk.Now()) {
+		t.Fatalf("expected pool idle at %v, got idle=%v lastIdle=%v", clk.Now(), idle, lastIdle)
+	}
+	if p.IsModelActive(model0) {
+		t.Fatal("expected model0 inactive after UnloadAll")
+	}
+
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	if len(resolver.unloaded) != 1 || resolver.unloaded[0] != model0 {
+		t.Fatalf("expected OnModelUnloaded(%s), got %v", model0.String(), resolver.unloaded)
+	}
+
+	_ = p.Close()
+}

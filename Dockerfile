@@ -104,7 +104,7 @@ LABEL org.opencontainers.image.title="voicevox-go" \
       org.opencontainers.image.source="https://github.com/liry24/voicevox-go" \
       org.opencontainers.image.licenses="LicenseRef-VOICEVOX-Composite"
 
-# Layer 1: Base OS runtime libs + jemalloc + non-root user
+# Layer 1: Base OS runtime libs + jemalloc + non-root user + lazy cache dir
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       libstdc++6 \
@@ -112,7 +112,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libopus0 \
       libjemalloc2 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -s /usr/sbin/nologin voicevox
+    && useradd -r -u 10001 -s /usr/sbin/nologin voicevox \
+    && mkdir -p /var/cache/voicevox/models \
+    && chown -R voicevox:voicevox /var/cache/voicevox \
+    && chmod 0750 /var/cache/voicevox/models
 
 # Layer 2: Open JTalk dictionary + license notices
 COPY --from=dict-downloader /out/open_jtalk_dic_utf_8-1.11 /usr/local/share/open_jtalk_dic_utf_8-1.11

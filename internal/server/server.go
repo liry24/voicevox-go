@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -46,9 +47,14 @@ type Deps struct {
 	MaxChunkRunes      int
 	MaxTextRunes       int
 	MaxAudioQueryRunes int
+	AllowExitOnUnload  bool
+	OnShutdown         func()
+	Clock              func() time.Time
 	Logger             *slog.Logger
 }
 
+// Server serves Surface A (VOICEVOX Engine compatible) and Surface B (/v1/*) endpoints
+// with atomic draining state management for on-demand worker shutdown.
 type Server struct {
 	catalog            *catalog.Catalog
 	pool               *pool.Pool
@@ -59,12 +65,21 @@ type Server struct {
 	maxChunkRunes      int
 	maxTextRunes       int
 	maxAudioQueryRunes int
+	allowExitOnUnload  bool
+	onShutdown         func()
+	now                func() time.Time
 	logger             *slog.Logger
+	handler            http.Handler
+
+	stateMu      sync.Mutex
+	draining     bool
+	inFlight     int64
+	lastActive   time.Time
+	shutdownOnce sync.Once
 }
 
-// NewHandler creates the HTTP handler serving Surface A (VOICEVOX Engine compatible)
-// and Surface B (/v1/* low-latency & memory management endpoints).
-func NewHandler(deps Deps) http.Handler {
+// New constructs a Server implementing http.Handler and lifecycle draining methods.
+func New(deps Deps) *Server {
 	logger := deps.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -89,6 +104,10 @@ func NewHandler(deps Deps) http.Handler {
 	if maxAudioQueryRunes <= 0 {
 		maxAudioQueryRunes = maxChunkRunes
 	}
+	clock := deps.Clock
+	if clock == nil {
+		clock = time.Now
+	}
 
 	s := &Server{
 		catalog:            deps.Catalog,
@@ -100,7 +119,11 @@ func NewHandler(deps Deps) http.Handler {
 		maxChunkRunes:      maxChunkRunes,
 		maxTextRunes:       maxTextRunes,
 		maxAudioQueryRunes: maxAudioQueryRunes,
+		allowExitOnUnload:  deps.AllowExitOnUnload,
+		onShutdown:         deps.OnShutdown,
+		now:                clock,
 		logger:             logger,
+		lastActive:         clock(),
 	}
 
 	mux := http.NewServeMux()
@@ -124,7 +147,77 @@ func NewHandler(deps Deps) http.Handler {
 	mux.HandleFunc("POST /v1/unload", s.handleV1Unload)
 	mux.HandleFunc("GET /v1/status", s.handleV1Status)
 
-	return s.withMiddleware(mux)
+	s.handler = s.withMiddleware(mux)
+	return s
+}
+
+// NewHandler creates the HTTP handler serving Surface A (VOICEVOX Engine compatible)
+// and Surface B (/v1/* low-latency & memory management endpoints).
+func NewHandler(deps Deps) http.Handler {
+	return New(deps)
+}
+
+// ServeHTTP dispatches incoming HTTP requests through draining and auth middleware.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handler.ServeHTTP(w, r)
+}
+
+// BeginDrain atomically transitions the server to Draining mode so new requests
+// immediately receive 503 worker_draining with Connection: close.
+// Returns true if this call performed the Serving -> Draining transition.
+func (s *Server) BeginDrain() bool {
+	s.stateMu.Lock()
+	if s.draining {
+		s.stateMu.Unlock()
+		return false
+	}
+	s.draining = true
+	s.stateMu.Unlock()
+	return true
+}
+
+// IsDraining reports whether the server has entered Draining mode.
+func (s *Server) IsDraining() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.draining
+}
+
+// TryDrainIfIdle atomically verifies that no HTTP requests are in flight, the pool is idle,
+// and continuous idleness has lasted at least ttl, transitioning to Draining under stateMu.
+func (s *Server) TryDrainIfIdle(ttl time.Duration) bool {
+	if ttl <= 0 {
+		return false
+	}
+	s.stateMu.Lock()
+	if s.draining || s.inFlight != 0 {
+		s.stateMu.Unlock()
+		return false
+	}
+	idle, poolLastIdle := s.pool.IdleState()
+	if !idle {
+		s.stateMu.Unlock()
+		return false
+	}
+	last := s.lastActive
+	if poolLastIdle.After(last) {
+		last = poolLastIdle
+	}
+	if s.now().Sub(last) < ttl {
+		s.stateMu.Unlock()
+		return false
+	}
+	s.draining = true
+	s.stateMu.Unlock()
+	s.triggerShutdown()
+	return true
+}
+
+func (s *Server) triggerShutdown() {
+	if s.onShutdown == nil {
+		return
+	}
+	s.shutdownOnce.Do(s.onShutdown)
 }
 
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
@@ -145,6 +238,23 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 				"status", rw.status,
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
+		}()
+
+		s.stateMu.Lock()
+		if s.draining {
+			s.stateMu.Unlock()
+			rw.Header().Set("Connection", "close")
+			writeJSONCodeError(rw, http.StatusServiceUnavailable, "worker_draining", "server is shutting down")
+			return
+		}
+		s.inFlight++
+		s.stateMu.Unlock()
+
+		defer func() {
+			s.stateMu.Lock()
+			s.inFlight--
+			s.lastActive = s.now()
+			s.stateMu.Unlock()
 		}()
 
 		isPublicProbe := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
@@ -324,14 +434,14 @@ func (s *Server) handleAudioQuery(w http.ResponseWriter, r *http.Request) {
 
 	lease, err := s.pool.Acquire(r.Context(), styleID)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 	defer lease.Release()
 
 	queryJSON, err := s.engine.CreateAudioQuery(text, styleID)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 
@@ -367,14 +477,14 @@ func (s *Server) handleSynthesis(w http.ResponseWriter, r *http.Request) {
 
 	lease, err := s.pool.Acquire(r.Context(), styleID)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 	defer lease.Release()
 
 	wav, err := s.engine.Synthesis(normalized, styleID, upspeak)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 
@@ -398,7 +508,7 @@ func (s *Server) handleInitializeSpeaker(w http.ResponseWriter, r *http.Request)
 
 	loaded, err := s.pool.IsLoadedStyle(styleID)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 	if skipReinit && loaded {
@@ -406,10 +516,12 @@ func (s *Server) handleInitializeSpeaker(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if _, _, err := s.pool.Prewarm(r.Context(), []uint32{styleID}, false); err != nil {
-		writePoolOrEngineError(w, err)
+	lease, err := s.pool.Acquire(r.Context(), styleID)
+	if err != nil {
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
+	lease.Release()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -422,7 +534,7 @@ func (s *Server) handleIsInitializedSpeaker(w http.ResponseWriter, r *http.Reque
 
 	loaded, err := s.pool.IsLoadedStyle(styleID)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, loaded)
@@ -492,10 +604,12 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 	styleID := *req.StyleID
 	lease, err := s.pool.Acquire(r.Context(), styleID)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 	defer lease.Release()
+
+	useRenderPCM := format == "length_prefixed_opus" && s.catalog.StyleType(styleID) == "streaming_talk"
 
 	var combinedPCM []byte
 	zero := 0.0
@@ -506,7 +620,7 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 		}
 		queryJSON, err := s.engine.CreateAudioQuery(chunk, styleID)
 		if err != nil {
-			writePoolOrEngineError(w, err)
+			writePoolOrEngineError(w, r.Context(), err)
 			return
 		}
 
@@ -535,28 +649,27 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 		if err := r.Context().Err(); err != nil {
 			return
 		}
-		pcm, err := s.engine.RenderPCM(patched, styleID, true)
-		if errors.Is(err, core.ErrStyleNotFound) {
-			// Fall back to Synthesis for legacy talk-only VVM v1 models without StreamingTalkDomain.
-			wavBytes, synErr := s.engine.Synthesis(patched, styleID, true)
-			if synErr != nil {
-				writePoolOrEngineError(w, synErr)
+
+		var pcm []byte
+		if useRenderPCM {
+			pcm, err = s.engine.RenderPCM(patched, styleID, true)
+			if errors.Is(err, core.ErrStyleNotFound) {
+				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
+				pcm, err = s.synthesizePCM(patched, styleID)
+				if err != nil {
+					writeSynthesisError(w, r.Context(), err)
+					return
+				}
+			} else if err != nil {
+				writePoolOrEngineError(w, r.Context(), err)
 				return
 			}
-			var sr uint32
-			var ch, bps uint16
-			pcm, sr, ch, bps, err = ExtractPCMFromWAV(wavBytes)
+		} else {
+			pcm, err = s.synthesizePCM(patched, styleID)
 			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("decode synthesized wav: %v", err))
+				writeSynthesisError(w, r.Context(), err)
 				return
 			}
-			if sr != core.NativeSamplingRate || ch != 1 || bps != 16 {
-				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("unexpected native synthesis format: %dHz %dch %dbit", sr, ch, bps))
-				return
-			}
-		} else if err != nil {
-			writePoolOrEngineError(w, err)
-			return
 		}
 		if len(pcm)%2 != 0 {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm)))
@@ -609,6 +722,36 @@ type prewarmResponse struct {
 	RSSMB   float64              `json:"rss_mb"`
 }
 
+type wavDecodeError struct {
+	msg string
+}
+
+func (e wavDecodeError) Error() string { return e.msg }
+
+func (s *Server) synthesizePCM(patched []byte, styleID uint32) ([]byte, error) {
+	wavBytes, err := s.engine.Synthesis(patched, styleID, true)
+	if err != nil {
+		return nil, err
+	}
+	pcm, sr, ch, bps, err := ExtractPCMFromWAV(wavBytes)
+	if err != nil {
+		return nil, wavDecodeError{msg: fmt.Sprintf("decode synthesized wav: %v", err)}
+	}
+	if sr != core.NativeSamplingRate || ch != 1 || bps != 16 {
+		return nil, wavDecodeError{msg: fmt.Sprintf("unexpected native synthesis format: %dHz %dch %dbit", sr, ch, bps)}
+	}
+	return pcm, nil
+}
+
+func writeSynthesisError(w http.ResponseWriter, ctx context.Context, err error) {
+	var decErr wavDecodeError
+	if errors.As(err, &decErr) {
+		writeJSONError(w, http.StatusInternalServerError, decErr.Error())
+		return
+	}
+	writePoolOrEngineError(w, ctx, err)
+}
+
 func (s *Server) handleV1Prewarm(w http.ResponseWriter, r *http.Request) {
 	var req prewarmRequest
 	if err := decodeJSONBody(w, r, maxControlBodyBytes, &req); err != nil {
@@ -622,7 +765,7 @@ func (s *Server) handleV1Prewarm(w http.ResponseWriter, r *http.Request) {
 
 	results, rssMB, err := s.pool.Prewarm(r.Context(), req.StyleIDs, req.Unclaimed)
 	if err != nil {
-		writePoolOrEngineError(w, err)
+		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 	writeJSON(w, http.StatusOK, prewarmResponse{
@@ -632,8 +775,14 @@ func (s *Server) handleV1Prewarm(w http.ResponseWriter, r *http.Request) {
 }
 
 type unloadRequest struct {
-	All      bool     `json:"all"`
-	StyleIDs []uint32 `json:"style_ids"`
+	All          bool     `json:"all"`
+	StyleIDs     []uint32 `json:"style_ids"`
+	ExitWhenIdle bool     `json:"exit_when_idle"`
+}
+
+type unloadResponse struct {
+	pool.UnloadResult
+	Exiting bool `json:"exiting"`
 }
 
 func (s *Server) handleV1Unload(w http.ResponseWriter, r *http.Request) {
@@ -647,12 +796,32 @@ func (s *Server) handleV1Unload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.pool.Unload(req.All, req.StyleIDs)
-	if err != nil {
-		writePoolOrEngineError(w, err)
+	if req.All && req.ExitWhenIdle && s.allowExitOnUnload {
+		s.BeginDrain()
+		res, err := s.pool.UnloadAll()
+		w.Header().Set("Connection", "close")
+		if err != nil {
+			writePoolOrEngineError(w, r.Context(), err)
+			s.triggerShutdown()
+			return
+		}
+		writeJSON(w, http.StatusOK, unloadResponse{
+			UnloadResult: res,
+			Exiting:      true,
+		})
+		s.triggerShutdown()
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+
+	res, err := s.pool.Unload(req.All, req.StyleIDs)
+	if err != nil {
+		writePoolOrEngineError(w, r.Context(), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, unloadResponse{
+		UnloadResult: res,
+		Exiting:      false,
+	})
 }
 
 type statusResponse struct {
@@ -750,16 +919,20 @@ func validateScales(speed, pitch, intonation, volume, pre, post float64) error {
 	return nil
 }
 
-func writePoolOrEngineError(w http.ResponseWriter, err error) {
+func writePoolOrEngineError(w http.ResponseWriter, ctx context.Context, err error) {
 	switch {
-	case errors.Is(err, context.Canceled):
+	case ctx.Err() != nil:
 		return
+	case errors.Is(err, context.Canceled), errors.Is(err, pool.ErrClosed), errors.Is(err, core.ErrClosed):
+		w.Header().Set("Connection", "close")
+		writeJSONCodeError(w, http.StatusServiceUnavailable, "worker_draining", "server is shutting down")
 	case errors.Is(err, context.DeadlineExceeded):
 		writeJSONError(w, http.StatusGatewayTimeout, err.Error())
 	case errors.Is(err, pool.ErrStyleNotFound), errors.Is(err, core.ErrStyleNotFound), errors.Is(err, core.ErrModelNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, pool.ErrPoolExhausted), errors.Is(err, pool.ErrClosed), errors.Is(err, core.ErrClosed):
-		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, pool.ErrPoolExhausted):
+		w.Header().Set("Retry-After", "1")
+		writeJSONCodeError(w, http.StatusTooManyRequests, "pool_exhausted", "all VVM slots are busy")
 	default:
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 	}
@@ -780,6 +953,16 @@ func writeJSONError(w http.ResponseWriter, status int, detail string) {
 	data, _ := json.Marshal(struct {
 		Detail string `json:"detail"`
 	}{Detail: detail})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func writeJSONCodeError(w http.ResponseWriter, status int, code, detail string) {
+	data, _ := json.Marshal(struct {
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+	}{Error: code, Detail: detail})
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(data)

@@ -2,6 +2,8 @@ package main
 
 import (
 	"log/slog"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -100,5 +102,105 @@ func TestLoadConfigPortFallbackAndAudioQueryTracking(t *testing.T) {
 	}
 	if cfg.MaxAudioQueryRunes != 77 {
 		t.Fatalf("MaxAudioQueryRunes = %d, want 77 (tracking VV_MAX_CHUNK_RUNES)", cfg.MaxAudioQueryRunes)
+	}
+}
+
+func TestLoadConfigWorkerAndLazyDefaults(t *testing.T) {
+	cfg, err := LoadConfig(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("LoadConfig defaults: %v", err)
+	}
+	if cfg.UnixSocket != "" || cfg.UnixSocketMode != 0o600 {
+		t.Fatalf("unexpected unix socket defaults: %+v", cfg)
+	}
+	if cfg.WatchStdin || cfg.IdleExitTTL != 0 || cfg.AllowExitOnUnload {
+		t.Fatalf("unexpected worker defaults: %+v", cfg)
+	}
+	if cfg.LazyVVMTier != "" || cfg.LazyCacheDir != "/var/cache/voicevox/models" || cfg.LazyCacheMaxMB != 512 {
+		t.Fatalf("unexpected lazy defaults: %+v", cfg)
+	}
+	if cfg.VVMBaseURL != "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1" {
+		t.Fatalf("unexpected VVMBaseURL default: %q", cfg.VVMBaseURL)
+	}
+	if cfg.AcquireWaitTimeout != 2*time.Second {
+		t.Fatalf("unexpected AcquireWaitTimeout default: %v", cfg.AcquireWaitTimeout)
+	}
+}
+
+func TestLoadConfigWorkerAndLazyOverrides(t *testing.T) {
+	env := map[string]string{
+		"VV_UNIX_SOCKET":          "/run/voicevox/vv.sock",
+		"VV_UNIX_SOCKET_MODE":     "0660",
+		"VV_WATCH_STDIN":          "yes",
+		"VV_IDLE_EXIT_TTL":        "3m",
+		"VV_LAZY_VVM_TIER":        "commercial",
+		"VV_LAZY_CACHE_DIR":       "/data/vvm-cache",
+		"VV_LAZY_CACHE_MAX_MB":    "1024",
+		"VV_VVM_BASE_URL":         "https://mirror.example.com/vvm///",
+		"VV_ACQUIRE_WAIT_TIMEOUT": "0s",
+	}
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig overrides: %v", err)
+	}
+	if cfg.UnixSocket != "/run/voicevox/vv.sock" || cfg.UnixSocketMode != os.FileMode(0o660) {
+		t.Fatalf("unexpected socket config: %q %o", cfg.UnixSocket, cfg.UnixSocketMode)
+	}
+	if !cfg.WatchStdin || cfg.IdleExitTTL != 3*time.Minute || !cfg.AllowExitOnUnload {
+		t.Fatalf("expected auto AllowExitOnUnload=true and worker flags set, got %+v", cfg)
+	}
+	if cfg.LazyVVMTier != "commercial" || cfg.LazyCacheDir != "/data/vvm-cache" || cfg.LazyCacheMaxMB != 1024 {
+		t.Fatalf("unexpected lazy config: %+v", cfg)
+	}
+	if cfg.VVMBaseURL != "https://mirror.example.com/vvm" {
+		t.Fatalf("VVMBaseURL not normalized: %q", cfg.VVMBaseURL)
+	}
+	if cfg.AcquireWaitTimeout != -1 {
+		t.Fatalf("AcquireWaitTimeout = %v, want -1 for explicit 0", cfg.AcquireWaitTimeout)
+	}
+
+	// Explicit VV_ALLOW_EXIT_ON_UNLOAD=false overrides auto-enable.
+	env["VV_ALLOW_EXIT_ON_UNLOAD"] = "off"
+	cfg, err = LoadConfig(func(k string) string { return env[k] })
+	if err != nil || cfg.AllowExitOnUnload {
+		t.Fatalf("expected explicit AllowExitOnUnload=false, got (%v, %v)", cfg.AllowExitOnUnload, err)
+	}
+
+	// Auto-enabled when only VV_IDLE_EXIT_TTL > 0.
+	cfg, err = LoadConfig(func(k string) string {
+		if k == "VV_IDLE_EXIT_TTL" {
+			return "30"
+		}
+		return ""
+	})
+	if err != nil || !cfg.AllowExitOnUnload {
+		t.Fatalf("expected AllowExitOnUnload=true when VV_IDLE_EXIT_TTL>0, got (%v, %v)", cfg.AllowExitOnUnload, err)
+	}
+}
+
+func TestLoadConfigWorkerAndLazyValidationErrors(t *testing.T) {
+	tooLong := "/" + strings.Repeat("a", MaxUnixSocketPathLen)
+	badCases := []map[string]string{
+		{"VV_UNIX_SOCKET": "relative/vv.sock"},
+		{"VV_UNIX_SOCKET": tooLong},
+		{"VV_UNIX_SOCKET_MODE": "0000"},
+		{"VV_UNIX_SOCKET_MODE": "0888"},
+		{"VV_UNIX_SOCKET_MODE": "1000"},
+		{"VV_UNIX_SOCKET_MODE": "rwx"},
+		{"VV_WATCH_STDIN": "maybe"},
+		{"VV_ALLOW_EXIT_ON_UNLOAD": "nope"},
+		{"VV_IDLE_EXIT_TTL": "-1s"},
+		{"VV_IDLE_EXIT_TTL": "bad"},
+		{"VV_LAZY_VVM_TIER": "enterprise"},
+		{"VV_LAZY_CACHE_MAX_MB": "63"},
+		{"VV_VVM_BASE_URL": "ftp://example.com/vvm"},
+		{"VV_VVM_BASE_URL": "https://"},
+		{"VV_ACQUIRE_WAIT_TIMEOUT": "-5s"},
+	}
+
+	for _, env := range badCases {
+		if _, err := LoadConfig(func(k string) string { return env[k] }); err == nil {
+			t.Fatalf("expected validation error for %v", env)
+		}
 	}
 }

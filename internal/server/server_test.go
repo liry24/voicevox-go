@@ -13,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liry24/voicevox-go/internal/catalog"
 	"github.com/liry24/voicevox-go/internal/core"
@@ -453,7 +455,7 @@ func TestV1TTSRenderPCMFallbackToSynthesis(t *testing.T) {
 	ts, eng, _ := setupTestServer(t, "")
 	eng.renderPCMErr = core.ErrStyleNotFound
 
-	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":3,"output_format":"wav"}`))
+	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":3,"output_format":"length_prefixed_opus"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,8 +467,266 @@ func TestV1TTSRenderPCMFallbackToSynthesis(t *testing.T) {
 	if eng.synthesisCalls != 1 {
 		t.Fatalf("expected 1 Synthesis fallback call, got %d", eng.synthesisCalls)
 	}
-	if _, sr, ch, bps, err := ExtractPCMFromWAV(body); err != nil || sr != 24000 || ch != 1 || bps != 16 {
-		t.Fatalf("unexpected fallback wav: sr=%d ch=%d bps=%d err=%v", sr, ch, bps, err)
+	if len(body) == 0 {
+		t.Fatal("expected non-empty length_prefixed_opus fallback output")
+	}
+}
+
+func TestV1TTSDomainBranching(t *testing.T) {
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{
+			"name": "Mixed",
+			"speaker_uuid": "u-mixed",
+			"version": "0.17.1",
+			"styles": [
+				{"name": "Stream", "id": 3, "type": "streaming_talk"},
+				{"name": "Legacy", "id": 4, "type": "talk"}
+			]
+		}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{
+		idByPath: map[string]core.ModelID{p0: id0},
+		loaded:   make(map[core.ModelID]bool),
+	}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+	ts := httptest.NewServer(New(Deps{
+		Catalog: cat,
+		Pool:    p,
+		Engine:  eng,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	}))
+	defer ts.Close()
+
+	// 1. streaming_talk + length_prefixed_opus -> RenderPCM
+	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"あ","style_id":3,"output_format":"length_prefixed_opus"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eng.renderPCMCalls != 1 || eng.synthesisCalls != 0 {
+		t.Fatalf("streaming_talk+opus: status=%d render=%d syn=%d", resp.StatusCode, eng.renderPCMCalls, eng.synthesisCalls)
+	}
+
+	// 2. talk + length_prefixed_opus -> Synthesis (no RenderPCM attempt)
+	resp, err = http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"あ","style_id":4,"output_format":"length_prefixed_opus"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eng.renderPCMCalls != 1 || eng.synthesisCalls != 1 {
+		t.Fatalf("talk+opus: status=%d render=%d syn=%d", resp.StatusCode, eng.renderPCMCalls, eng.synthesisCalls)
+	}
+
+	// 3. streaming_talk + wav -> Synthesis
+	resp, err = http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"あ","style_id":3,"output_format":"wav"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eng.renderPCMCalls != 1 || eng.synthesisCalls != 2 {
+		t.Fatalf("streaming_talk+wav: status=%d render=%d syn=%d", resp.StatusCode, eng.renderPCMCalls, eng.synthesisCalls)
+	}
+}
+
+func TestPoolExhausted429AndClientCancel(t *testing.T) {
+	dir := t.TempDir()
+	idByPath := make(map[string]core.ModelID)
+	for i := 0; i < 2; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("%d.vvm", i))
+		if err := os.WriteFile(p, []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		id, _ := core.ParseModelID(fmt.Sprintf("11111111-1111-1111-1111-11111111110%d", i))
+		idByPath[p] = id
+	}
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(path string) (core.ModelID, string, error) {
+		var idx int
+		fmt.Sscanf(filepath.Base(path), "%d.vvm", &idx)
+		return idByPath[path], fmt.Sprintf(`[{"name":"S%d","speaker_uuid":"u%d","version":"0.17.1","styles":[{"name":"N","id":%d,"type":"streaming_talk"}]}]`, idx, idx, idx), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &stubEngine{idByPath: idByPath, loaded: make(map[core.ModelID]bool)}
+	pCfg := pool.DefaultConfig()
+	pCfg.BaseSlots = 1
+	pCfg.MaxSlots = 1
+	pCfg.AcquireWaitTimeout = -1
+	p := pool.New(cat, eng, &stubReclaimer{}, pCfg)
+	defer p.Close()
+
+	// Hold style 0 busy so style 1 saturates the pool.
+	lease, err := p.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	h := New(Deps{Catalog: cat, Pool: p, Engine: eng})
+
+	req := httptest.NewRequest(http.MethodPost, "/audio_query?text=hi&speaker=1", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("Retry-After = %q, want 1", rec.Header().Get("Retry-After"))
+	}
+	var errBody map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &errBody)
+	if errBody["error"] != "pool_exhausted" {
+		t.Fatalf("error = %q, want pool_exhausted", errBody["error"])
+	}
+
+	// Canceled client request writes no error body.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w := httptest.NewRecorder()
+	writePoolOrEngineError(w, ctx, pool.ErrPoolExhausted)
+	if w.Body.Len() != 0 {
+		t.Fatalf("expected empty body on canceled context, got %q", w.Body.String())
+	}
+
+	// Backend context.Canceled while client context is still active returns 503 worker_draining (never silent 200 OK).
+	wDrain := httptest.NewRecorder()
+	writePoolOrEngineError(wDrain, context.Background(), fmt.Errorf("download 1.vvm: %w", context.Canceled))
+	if wDrain.Code != http.StatusServiceUnavailable {
+		t.Fatalf("backend cancel status = %d, want 503", wDrain.Code)
+	}
+	if wDrain.Header().Get("Connection") != "close" {
+		t.Fatalf("backend cancel Connection = %q, want close", wDrain.Header().Get("Connection"))
+	}
+	var drainBody map[string]string
+	if err := json.Unmarshal(wDrain.Body.Bytes(), &drainBody); err != nil {
+		t.Fatalf("decode backend cancel body: %v raw=%q", err, wDrain.Body.String())
+	}
+	if drainBody["error"] != "worker_draining" {
+		t.Fatalf("backend cancel error = %q, want worker_draining", drainBody["error"])
+	}
+
+	// Also verify through an actual HTTP handler path (engine returns wrapped context.Canceled while client stays connected).
+	cancelEng := &stubEngine{
+		idByPath: idByPath,
+		loaded:   make(map[core.ModelID]bool),
+		onCreateAudioQuery: func(int) {
+			// handled via renderPCMErr below
+		},
+		renderPCMErr: fmt.Errorf("resolve model: %w", context.Canceled),
+	}
+	cancelPool := pool.New(cat, cancelEng, &stubReclaimer{}, pool.DefaultConfig())
+	defer cancelPool.Close()
+	cancelTS := httptest.NewServer(New(Deps{Catalog: cat, Pool: cancelPool, Engine: cancelEng}))
+	defer cancelTS.Close()
+
+	cResp, err := http.Post(cancelTS.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":0,"output_format":"length_prefixed_opus"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBody, _ := io.ReadAll(cResp.Body)
+	cResp.Body.Close()
+	if cResp.StatusCode != http.StatusServiceUnavailable || !cResp.Close || !strings.Contains(string(cBody), `"worker_draining"`) {
+		t.Fatalf("HTTP backend cancel: status=%d close=%v body=%s", cResp.StatusCode, cResp.Close, string(cBody))
+	}
+}
+
+func TestDrainingAndExitWhenIdle(t *testing.T) {
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{"name":"S0","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"N","id":3,"type":"streaming_talk"}]}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &stubEngine{idByPath: map[string]core.ModelID{p0: id0}, loaded: make(map[core.ModelID]bool)}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+
+	// 1. Disallowed exit_when_idle returns exiting=false and keeps serving.
+	var shutdownCalls atomic.Int32
+	sDisallowed := New(Deps{
+		Catalog:           cat,
+		Pool:              p,
+		Engine:            eng,
+		AllowExitOnUnload: false,
+		OnShutdown:        func() { shutdownCalls.Add(1) },
+	})
+	rec := httptest.NewRecorder()
+	sDisallowed.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/unload", strings.NewReader(`{"all":true,"exit_when_idle":true}`)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"exiting":false`) || shutdownCalls.Load() != 0 {
+		t.Fatalf("disallowed exit_when_idle: code=%d body=%s shutdown=%d", rec.Code, rec.Body.String(), shutdownCalls.Load())
+	}
+
+	// 2. Allowed exit_when_idle drains, returns Connection: close + exiting=true, and rejects subsequent /health with 503.
+	sAllowed := New(Deps{
+		Catalog:           cat,
+		Pool:              p,
+		Engine:            eng,
+		AllowExitOnUnload: true,
+		OnShutdown:        func() { shutdownCalls.Add(1) },
+	})
+	ts := httptest.NewServer(sAllowed)
+	defer ts.Close()
+
+	client := ts.Client()
+	r1, err := client.Post(ts.URL+"/v1/unload", "application/json", strings.NewReader(`{"all":true,"exit_when_idle":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || !r1.Close || !strings.Contains(string(b1), `"exiting":true`) || shutdownCalls.Load() != 1 {
+		t.Fatalf("allowed exit_when_idle: status=%d close=%v body=%s shutdown=%d", r1.StatusCode, r1.Close, string(b1), shutdownCalls.Load())
+	}
+
+	rHealth, err := client.Get(ts.URL + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bHealth, _ := io.ReadAll(rHealth.Body)
+	rHealth.Body.Close()
+	if rHealth.StatusCode != http.StatusServiceUnavailable || !rHealth.Close || !strings.Contains(string(bHealth), `"worker_draining"`) {
+		t.Fatalf("draining /health: status=%d close=%v body=%s", rHealth.StatusCode, rHealth.Close, string(bHealth))
+	}
+
+	// 3. TryDrainIfIdle transitions atomically only after TTL elapses while idle.
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	var idleShutdown atomic.Int32
+	sIdle := New(Deps{
+		Catalog:    cat,
+		Pool:       p,
+		Engine:     eng,
+		Clock:      func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+		OnShutdown: func() { idleShutdown.Add(1) },
+	})
+	if sIdle.TryDrainIfIdle(time.Second) {
+		t.Fatal("should not drain before TTL")
+	}
+	mu.Lock()
+	now = now.Add(2 * time.Second)
+	mu.Unlock()
+	if !sIdle.TryDrainIfIdle(time.Second) || !sIdle.IsDraining() || idleShutdown.Load() != 1 {
+		t.Fatal("expected atomic transition to draining after TTL")
 	}
 }
 
@@ -555,7 +815,7 @@ func TestV1TTSCancelsBetweenChunks(t *testing.T) {
 		}
 	}
 
-	body := `{"text":"これはテスト文です。二番目の文も続けます。三番目の文です。","style_id":3,"output_format":"wav"}`
+	body := `{"text":"これはテスト文です。二番目の文も続けます。三番目の文です。","style_id":3,"output_format":"length_prefixed_opus"}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(body)).WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()

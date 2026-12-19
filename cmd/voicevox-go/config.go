@@ -3,24 +3,44 @@ package main
 import (
 	"fmt"
 	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/liry24/voicevox-go/internal/catalog"
 	"github.com/liry24/voicevox-go/internal/chunker"
 	"github.com/liry24/voicevox-go/internal/pool"
 	"github.com/liry24/voicevox-go/internal/server"
+)
+
+const (
+	// MaxUnixSocketPathLen enforces a conservative limit below Linux sockaddr_un.sun_path (108 bytes).
+	MaxUnixSocketPathLen = 100
+	minLazyCacheMaxMB    = 64
 )
 
 // Config holds all runtime parameters resolved from VV_* environment variables.
 type Config struct {
 	Host                string
 	Port                string
+	UnixSocket          string
+	UnixSocketMode      os.FileMode
+	WatchStdin          bool
+	IdleExitTTL         time.Duration
+	AllowExitOnUnload   bool
 	APIKey              string
 	CPUNumThreads       uint16
 	OnnxRuntimePath     string
 	OpenJtalkDicDir     string
 	ModelsDir           string
+	LazyVVMTier         string
+	LazyCacheDir        string
+	LazyCacheMaxMB      int
+	VVMBaseURL          string
+	AcquireWaitTimeout  time.Duration
 	BaseSlots           int
 	MaxSlots            int
 	BaseIdleTTL         time.Duration
@@ -39,11 +59,16 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		Host:                "",
 		Port:                "50021",
+		UnixSocketMode:      0o600,
 		APIKey:              getenv("VV_API_KEY"),
 		CPUNumThreads:       2,
 		OnnxRuntimePath:     "/usr/local/lib/libvoicevox_onnxruntime.so.1.23.2",
 		OpenJtalkDicDir:     "/usr/local/share/open_jtalk_dic_utf_8-1.11",
 		ModelsDir:           "/var/lib/voicevox/models",
+		LazyCacheDir:        catalog.DefaultLazyCacheDir,
+		LazyCacheMaxMB:      catalog.DefaultLazyCacheMaxMB,
+		VVMBaseURL:          catalog.DefaultVVMBaseURL,
+		AcquireWaitTimeout:  pool.DefaultAcquireWaitTimeout,
 		BaseSlots:           pool.DefaultBaseSlots,
 		MaxSlots:            pool.DefaultMaxSlots,
 		BaseIdleTTL:         pool.DefaultBaseIdleTTL,
@@ -72,6 +97,36 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		}
 		cfg.Port = v
 	}
+
+	if v := strings.TrimSpace(getenv("VV_UNIX_SOCKET")); v != "" {
+		if !filepath.IsAbs(v) && !strings.HasPrefix(v, "/") {
+			return cfg, fmt.Errorf("invalid VV_UNIX_SOCKET %q: must be an absolute path", v)
+		}
+		if len(v) > MaxUnixSocketPathLen {
+			return cfg, fmt.Errorf("invalid VV_UNIX_SOCKET %q: path length %d exceeds %d bytes", v, len(v), MaxUnixSocketPathLen)
+		}
+		cfg.UnixSocket = v
+	}
+	if v := strings.TrimSpace(getenv("VV_UNIX_SOCKET_MODE")); v != "" {
+		mode, err := strconv.ParseUint(v, 8, 32)
+		if err != nil || mode < 0o001 || mode > 0o777 {
+			return cfg, fmt.Errorf("invalid VV_UNIX_SOCKET_MODE %q: must be octal 0001..0777", v)
+		}
+		cfg.UnixSocketMode = os.FileMode(mode)
+	}
+
+	if err := parseBoolEnv(getenv, "VV_WATCH_STDIN", &cfg.WatchStdin); err != nil {
+		return cfg, err
+	}
+	if err := parseDurationEnv(getenv, "VV_IDLE_EXIT_TTL", &cfg.IdleExitTTL, true); err != nil {
+		return cfg, err
+	}
+
+	// Default AllowExitOnUnload to true when running in worker/UNIX-socket or idle-exit mode.
+	cfg.AllowExitOnUnload = cfg.UnixSocket != "" || cfg.IdleExitTTL > 0
+	if err := parseBoolEnv(getenv, "VV_ALLOW_EXIT_ON_UNLOAD", &cfg.AllowExitOnUnload); err != nil {
+		return cfg, err
+	}
 	if v := strings.TrimSpace(getenv("VV_CPU_NUM_THREADS")); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 65535 {
@@ -87,6 +142,35 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if v := strings.TrimSpace(getenv("VV_MODELS_DIR")); v != "" {
 		cfg.ModelsDir = v
+	}
+
+	if v := getenv("VV_LAZY_VVM_TIER"); strings.TrimSpace(v) != "" {
+		tier, err := catalog.ValidateTier(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.LazyVVMTier = tier
+	}
+	if v := strings.TrimSpace(getenv("VV_LAZY_CACHE_DIR")); v != "" {
+		cfg.LazyCacheDir = v
+	}
+	if err := parsePositiveIntEnv(getenv, "VV_LAZY_CACHE_MAX_MB", &cfg.LazyCacheMaxMB, minLazyCacheMaxMB); err != nil {
+		return cfg, err
+	}
+	if v := strings.TrimSpace(getenv("VV_VVM_BASE_URL")); v != "" {
+		parsed, err := url.Parse(v)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return cfg, fmt.Errorf("invalid VV_VVM_BASE_URL %q: must be an http or https URL with host", v)
+		}
+		cfg.VVMBaseURL = strings.TrimRight(v, "/")
+	}
+
+	if err := parseDurationEnv(getenv, "VV_ACQUIRE_WAIT_TIMEOUT", &cfg.AcquireWaitTimeout, true); err != nil {
+		return cfg, err
+	}
+	// Map explicit 0 -> -1 so pool disables waiting rather than substituting DefaultAcquireWaitTimeout.
+	if strings.TrimSpace(getenv("VV_ACQUIRE_WAIT_TIMEOUT")) != "" && cfg.AcquireWaitTimeout == 0 {
+		cfg.AcquireWaitTimeout = -1
 	}
 
 	if err := parsePositiveIntEnv(getenv, "VV_BASE_SLOTS", &cfg.BaseSlots, 1); err != nil {
@@ -186,4 +270,21 @@ func parseDurationEnv(getenv func(string) string, key string, dst *time.Duration
 	}
 	*dst = d
 	return nil
+}
+
+func parseBoolEnv(getenv func(string) string, key string, dst *bool) error {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return nil
+	}
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		*dst = true
+		return nil
+	case "0", "false", "no", "off":
+		*dst = false
+		return nil
+	default:
+		return fmt.Errorf("invalid %s %q: must be a boolean (1/true/yes/on or 0/false/no/off)", key, raw)
+	}
 }
