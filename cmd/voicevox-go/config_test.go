@@ -16,14 +16,14 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.Host != "" || cfg.Port != "50021" || cfg.CPUNumThreads != 2 {
 		t.Fatalf("unexpected network/thread defaults: %+v", cfg)
 	}
-	if cfg.BaseSlots != 3 || cfg.MaxSlots != 5 || cfg.MaxRSSMB != 2400 {
+	if cfg.BaseSlots != 1 || cfg.MaxSlots != 2 || cfg.MaxRSSMB != 2400 {
 		t.Fatalf("unexpected pool defaults: %+v", cfg)
 	}
 	if cfg.MaxChunkRunes != 95 || cfg.MaxTextRunes != 1000 || cfg.MaxAudioQueryRunes != 95 {
 		t.Fatalf("unexpected rune limit defaults: %+v", cfg)
 	}
-	if cfg.BaseIdleTTL != 300*time.Second || cfg.BurstIdleTTL != 240*time.Second ||
-		cfg.MinDwellTTL != 90*time.Second || cfg.UnclaimedPrewarmTTL != 90*time.Second {
+	if cfg.BaseIdleTTL != 90*time.Second || cfg.BurstIdleTTL != 45*time.Second ||
+		cfg.MinDwellTTL != 30*time.Second || cfg.UnclaimedPrewarmTTL != 30*time.Second {
 		t.Fatalf("unexpected TTL defaults: %+v", cfg)
 	}
 }

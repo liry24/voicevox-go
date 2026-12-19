@@ -24,16 +24,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && echo "${VVM_TERMS_SHA256}  /out/licenses/TERMS.txt" | sha256sum -c -
 
 # ------------------------------------------------------------------------------
-# Stage 2: voicevox_onnxruntime (1.23.2) & voicevox_core (0.17.1)
+# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.1)
 # ------------------------------------------------------------------------------
 FROM debian:trixie-slim AS libs-downloader
 
+ARG CORE_VERSION=v0.17.1-liry.1
+ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.1/voicevox_core-linux-x64-v0.17.1-liry.1.tar.gz"
+ARG CORE_SHA256="a19dd2264b4f4618f12d70073c05bd647bf8c7fd2e7918c15e57828dd2efe714"
+
 ENV ORT_URL="https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz"
 ENV ORT_SHA256="0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb"
-ENV CORE_URL="https://github.com/VOICEVOX/voicevox_core/releases/download/0.17.1/voicevox_core-linux-x64-0.17.1.zip"
-ENV CORE_SHA256="844b49ce48040ecd85c8b2baaf75f77855277a0f92f6e87ea7ec45c820943323"
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /out/include /out/lib /out/licenses /tmp/ort /tmp/core \
     && curl -fsSL "${ORT_URL}" -o /tmp/ort.tgz \
@@ -41,13 +43,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && tar -xzf /tmp/ort.tgz -C /tmp/ort \
     && cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /out/lib/ \
     && cp /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/TERMS.txt /out/licenses/ONNXRUNTIME_TERMS.txt \
-    && curl -fsSL "${CORE_URL}" -o /tmp/core.zip \
-    && echo "${CORE_SHA256}  /tmp/core.zip" | sha256sum -c - \
-    && unzip -q /tmp/core.zip -d /tmp/core \
-    && cp /tmp/core/voicevox_core-linux-x64-0.17.1/include/voicevox_core.h /out/include/voicevox_core.h \
-    && cp -a /tmp/core/voicevox_core-linux-x64-0.17.1/lib/libvoicevox_core.so /out/lib/libvoicevox_core.so \
-    && cp /tmp/core/voicevox_core-linux-x64-0.17.1/LICENSE /out/licenses/VOICEVOX_CORE_LICENSE \
-    && rm -rf /tmp/ort.tgz /tmp/core.zip /tmp/ort /tmp/core
+    && curl -fsSL "${CORE_URL}" -o /tmp/core.tar.gz \
+    && echo "${CORE_SHA256}  /tmp/core.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/core.tar.gz -C /tmp/core \
+    && cp /tmp/core/voicevox_core-linux-x64-${CORE_VERSION}/include/voicevox_core.h /out/include/voicevox_core.h \
+    && cp -a /tmp/core/voicevox_core-linux-x64-${CORE_VERSION}/lib/libvoicevox_core.so /out/lib/libvoicevox_core.so \
+    && cp /tmp/core/voicevox_core-linux-x64-${CORE_VERSION}/LICENSE /out/licenses/VOICEVOX_CORE_LICENSE \
+    && rm -rf /tmp/ort.tgz /tmp/core.tar.gz /tmp/ort /tmp/core
 
 # ------------------------------------------------------------------------------
 # Stage 3: voicevox_vvm (0.17.1) selective download + SHA-256 verification
@@ -125,7 +127,7 @@ COPY --from=libs-downloader /out/licenses/ONNXRUNTIME_TERMS.txt /usr/share/licen
 COPY --from=libs-downloader /out/licenses/VOICEVOX_CORE_LICENSE /usr/share/licenses/voicevox-go/VOICEVOX_CORE_LICENSE
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/voicevox-go/
 
-# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & Core (0.17.1)
+# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.1)
 COPY --from=libs-downloader /out/lib/ /usr/local/lib/
 RUN ldconfig
 
@@ -135,13 +137,19 @@ COPY --from=vvm-downloader /out/models/ /var/lib/voicevox/models/
 # Layer 5 (topmost): Go binary (~12 MB)
 COPY --from=builder /out/voicevox-go /usr/local/bin/voicevox-go
 
-ENV LD_PRELOAD=libjemalloc.so.2 \
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
     MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
     VV_ONNXRUNTIME_PATH=/usr/local/lib/libvoicevox_onnxruntime.so.1.23.2 \
     VV_OPEN_JTALK_DIC_DIR=/usr/local/share/open_jtalk_dic_utf_8-1.11 \
     VV_MODELS_DIR=/var/lib/voicevox/models \
     VV_CPU_NUM_THREADS=2 \
-    VV_HOST=""
+    VV_HOST="" \
+    VV_CORE_ORT_ARENA=disabled \
+    VV_CORE_ARENA_SHRINK=true \
+    VV_CORE_GLOBAL_THREADS=2 \
+    VV_CORE_TALK_ONLY=true \
+    VV_CORE_LAZY_JTALK=true \
+    VV_CORE_PURGE_JTALK_ON_EMPTY=true
 
 USER voicevox
 EXPOSE 50021

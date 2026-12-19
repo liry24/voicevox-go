@@ -6,9 +6,9 @@ Distributed container images (`ghcr.io/liry24/voicevox-go`, OCI license `License
 
 ---
 
-## 1. VOICEVOX CORE (`0.17.1`)
+## 1. VOICEVOX CORE (`v0.17.1-liry.1`, fork of `0.17.1`)
 
-- Source: `https://github.com/VOICEVOX/voicevox_core`
+- Source: `https://github.com/liry24/voicevox_core` (low-memory fork of `https://github.com/VOICEVOX/voicevox_core`)
 - License: **MIT License** (`Copyright (c) 2021 Hiroshiba Kazuyuki`)
 
 ---

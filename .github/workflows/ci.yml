@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libopus-dev curl unzip
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libopus-dev curl
 
           curl -fsSL "https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz" -o /tmp/ort.tgz
           echo "0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb  /tmp/ort.tgz" | sha256sum -c -
@@ -49,13 +49,13 @@ jobs:
           tar -xzf /tmp/ort.tgz -C /tmp/ort
           sudo cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
 
-          curl -fsSL "https://github.com/VOICEVOX/voicevox_core/releases/download/0.17.1/voicevox_core-linux-x64-0.17.1.zip" -o /tmp/core.zip
-          echo "844b49ce48040ecd85c8b2baaf75f77855277a0f92f6e87ea7ec45c820943323  /tmp/core.zip" | sha256sum -c -
-          unzip -q /tmp/core.zip -d /tmp/core
-          sudo cp /tmp/core/voicevox_core-linux-x64-0.17.1/include/voicevox_core.h /usr/local/include/voicevox_core.h
-          sudo cp -a /tmp/core/voicevox_core-linux-x64-0.17.1/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.1/voicevox_core-linux-x64-v0.17.1-liry.1.tar.gz" -o /tmp/core.tar.gz
+          echo "a19dd2264b4f4618f12d70073c05bd647bf8c7fd2e7918c15e57828dd2efe714  /tmp/core.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/core.tar.gz -C /tmp/core
+          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.1/include/voicevox_core.h /usr/local/include/voicevox_core.h
+          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.1/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
           sudo ldconfig
-          rm -rf /tmp/ort.tgz /tmp/core.zip /tmp/ort /tmp/core
+          rm -rf /tmp/ort.tgz /tmp/core.tar.gz /tmp/ort /tmp/core
 
       - name: Go vet & unit tests (CGO_ENABLED=1 + race, and CGO_ENABLED=0)
         run: |
@@ -111,8 +111,7 @@ jobs:
           curl -fsS http://127.0.0.1:50021/speakers | grep -q '"ずんだもん"'
           curl -fsS http://127.0.0.1:50021/v1/speakers | grep -q '"ずんだもん"'
           status_init=$(curl -fsS http://127.0.0.1:50021/v1/status)
-          echo "$status_init" | grep -q '"loaded_slots":0'
-          echo "$status_init" | grep -q '"allocator":"jemalloc"'
+          echo "$status_init" | jq -e '.loaded_slots == 0 and .allocator == "jemalloc" and .base_slots == 1 and .max_slots == 2'
 
           # 3. Prewarm unclaimed -> loaded
           curl -fsS -X POST http://127.0.0.1:50021/v1/prewarm \
@@ -131,6 +130,9 @@ jobs:
             -d '{"text":"テスト音声です。","style_id":3,"output_format":"wav"}' \
             -o /tmp/out.wav
           head -c 4 /tmp/out.wav | grep -q 'RIFF'
+
+          echo "Post-synthesis /v1/status:"
+          curl -fsS http://127.0.0.1:50021/v1/status
 
           # 5. Surface A: /audio_query + /synthesis
           curl -fsS -X POST "http://127.0.0.1:50021/audio_query?text=おはよう&speaker=3" -o /tmp/aq.json
@@ -155,7 +157,7 @@ jobs:
           # 8. UNIX Domain Socket + exit_when_idle graceful shutdown + socket removal
           sock_dir=$(mktemp -d)
           chmod 0777 "$sock_dir"
-          trap 'docker logs vv-smoke || true; docker rm -f vv-smoke vv-unix || true; rm -rf "$sock_dir"' EXIT
+          trap 'docker logs vv-smoke || true; docker logs vv-idle || true; docker rm -f vv-smoke vv-unix vv-idle || true; rm -rf "$sock_dir"' EXIT
           docker run -d --name vv-unix \
             -v "${sock_dir}:/sock" \
             -e VV_UNIX_SOCKET=/sock/vv.sock \
@@ -175,6 +177,33 @@ jobs:
           exit_code=$(docker wait vv-unix)
           test "$exit_code" -eq 0
           test ! -e "${sock_dir}/vv.sock"
+
+          # 9. Idle VVM unload + VV_IDLE_EXIT_TTL auto-exit (zero HTTP polling during idle wait)
+          docker run -d --name vv-idle \
+            -v "${sock_dir}:/sock" \
+            -e VV_UNIX_SOCKET=/sock/vv-idle.sock \
+            -e VV_UNIX_SOCKET_MODE=0666 \
+            -e VV_BASE_IDLE_TTL=2s \
+            -e VV_IDLE_EXIT_TTL=2s \
+            voicevox-go:smoke
+
+          for i in $(seq 1 30); do
+            if curl -fsS --unix-socket "${sock_dir}/vv-idle.sock" http://localhost/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS --unix-socket "${sock_dir}/vv-idle.sock" -X POST http://localhost/v1/tts \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"アイドル自動終了テスト。","style_id":3,"output_format":"length_prefixed_opus"}' \
+            -o /tmp/idle.lpopus
+          test -s /tmp/idle.lpopus
+          curl -fsS --unix-socket "${sock_dir}/vv-idle.sock" http://localhost/v1/status | jq -e '.loaded_slots == 1'
+          sleep 3
+          curl -fsS --unix-socket "${sock_dir}/vv-idle.sock" http://localhost/v1/status | tee /dev/stderr | jq -e '.loaded_slots == 0'
+          exit_code=$(timeout 20 docker wait vv-idle)
+          test "$exit_code" -eq 0
+          test ! -e "${sock_dir}/vv-idle.sock"
 
   ci-ok:
     if: always()

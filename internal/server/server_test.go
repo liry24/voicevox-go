@@ -710,7 +710,7 @@ func TestDrainingAndExitWhenIdle(t *testing.T) {
 
 	// 3. TryDrainIfIdle transitions atomically only after TTL elapses while idle.
 	var mu sync.Mutex
-	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	now := p.LastIdleAt()
 	var idleShutdown atomic.Int32
 	sIdle := New(Deps{
 		Catalog:    cat,
