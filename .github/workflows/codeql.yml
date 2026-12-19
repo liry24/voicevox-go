@@ -1,0 +1,77 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: go
+            build-mode: manual
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        if: matrix.language == 'go'
+        with:
+          go-version-file: go.mod
+
+      - name: Install native dependencies for Go CGO analysis
+        if: matrix.language == 'go'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libopus-dev curl unzip
+
+          curl -fsSL "https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz" -o /tmp/ort.tgz
+          echo "0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb  /tmp/ort.tgz" | sha256sum -c -
+          mkdir -p /tmp/ort /tmp/core
+          tar -xzf /tmp/ort.tgz -C /tmp/ort
+          sudo cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
+
+          curl -fsSL "https://github.com/VOICEVOX/voicevox_core/releases/download/0.17.1/voicevox_core-linux-x64-0.17.1.zip" -o /tmp/core.zip
+          echo "844b49ce48040ecd85c8b2baaf75f77855277a0f92f6e87ea7ec45c820943323  /tmp/core.zip" | sha256sum -c -
+          unzip -q /tmp/core.zip -d /tmp/core
+          sudo cp /tmp/core/voicevox_core-linux-x64-0.17.1/include/voicevox_core.h /usr/local/include/voicevox_core.h
+          sudo cp -a /tmp/core/voicevox_core-linux-x64-0.17.1/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+          sudo ldconfig
+          rm -rf /tmp/ort.tgz /tmp/core.zip /tmp/ort /tmp/core
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+
+      - name: Build Go packages (CGO enabled)
+        if: matrix.language == 'go'
+        run: CGO_ENABLED=1 go build ./...
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
