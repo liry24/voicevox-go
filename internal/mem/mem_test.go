@@ -60,3 +60,15 @@ func TestParseStatmRSSBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestAllocator(t *testing.T) {
+	got := Allocator()
+	switch got {
+	case "jemalloc", "glibc", "go":
+	default:
+		t.Fatalf("unexpected Allocator() = %q", got)
+	}
+	if recGot := (DefaultReclaimer{}).Allocator(); recGot != got {
+		t.Fatalf("DefaultReclaimer.Allocator() = %q, want %q", recGot, got)
+	}
+}

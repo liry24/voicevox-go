@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/liry24/voicevox-go/internal/catalog"
 	"github.com/liry24/voicevox-go/internal/chunker"
@@ -23,6 +25,9 @@ import (
 )
 
 const (
+	// DefaultMaxTextRunes caps total input text runes accepted by POST /v1/tts.
+	DefaultMaxTextRunes = 1000
+
 	maxAudioQueryBodyBytes = 10 << 20 // 10 MiB
 	maxControlBodyBytes    = 1 << 20  // 1 MiB
 	engineManifestUUID     = "6f61f12d-52d7-4f88-a76c-4eb11a4f7841"
@@ -32,25 +37,29 @@ const (
 
 // Deps groups all dependencies needed to construct the Dual-Surface HTTP handler.
 type Deps struct {
-	Catalog       *catalog.Catalog
-	Pool          *pool.Pool
-	Engine        core.Engine
-	OpusFactory   opus.Factory
-	Reclaimer     mem.Reclaimer
-	APIKey        string
-	MaxChunkRunes int
-	Logger        *slog.Logger
+	Catalog            *catalog.Catalog
+	Pool               *pool.Pool
+	Engine             core.Engine
+	OpusFactory        opus.Factory
+	Reclaimer          mem.Reclaimer
+	APIKey             string
+	MaxChunkRunes      int
+	MaxTextRunes       int
+	MaxAudioQueryRunes int
+	Logger             *slog.Logger
 }
 
 type Server struct {
-	catalog       *catalog.Catalog
-	pool          *pool.Pool
-	engine        core.Engine
-	opusFactory   opus.Factory
-	reclaimer     mem.Reclaimer
-	apiKey        string
-	maxChunkRunes int
-	logger        *slog.Logger
+	catalog            *catalog.Catalog
+	pool               *pool.Pool
+	engine             core.Engine
+	opusFactory        opus.Factory
+	reclaimer          mem.Reclaimer
+	apiKey             string
+	maxChunkRunes      int
+	maxTextRunes       int
+	maxAudioQueryRunes int
+	logger             *slog.Logger
 }
 
 // NewHandler creates the HTTP handler serving Surface A (VOICEVOX Engine compatible)
@@ -72,21 +81,32 @@ func NewHandler(deps Deps) http.Handler {
 	if maxChunkRunes <= 0 {
 		maxChunkRunes = chunker.DefaultMaxRunes
 	}
+	maxTextRunes := deps.MaxTextRunes
+	if maxTextRunes <= 0 {
+		maxTextRunes = DefaultMaxTextRunes
+	}
+	maxAudioQueryRunes := deps.MaxAudioQueryRunes
+	if maxAudioQueryRunes <= 0 {
+		maxAudioQueryRunes = maxChunkRunes
+	}
 
 	s := &Server{
-		catalog:       deps.Catalog,
-		pool:          deps.Pool,
-		engine:        deps.Engine,
-		opusFactory:   opusFactory,
-		reclaimer:     reclaimer,
-		apiKey:        deps.APIKey,
-		maxChunkRunes: maxChunkRunes,
-		logger:        logger,
+		catalog:            deps.Catalog,
+		pool:               deps.Pool,
+		engine:             deps.Engine,
+		opusFactory:        opusFactory,
+		reclaimer:          reclaimer,
+		apiKey:             deps.APIKey,
+		maxChunkRunes:      maxChunkRunes,
+		maxTextRunes:       maxTextRunes,
+		maxAudioQueryRunes: maxAudioQueryRunes,
+		logger:             logger,
 	}
 
 	mux := http.NewServeMux()
 
 	// Surface A: Official VOICEVOX Engine compatible endpoints.
+	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /version", s.handleVersion)
 	mux.HandleFunc("GET /core_versions", s.handleCoreVersions)
 	mux.HandleFunc("GET /engine_manifest", s.handleEngineManifest)
@@ -98,6 +118,7 @@ func NewHandler(deps Deps) http.Handler {
 	mux.HandleFunc("GET /is_initialized_speaker", s.handleIsInitializedSpeaker)
 
 	// Surface B: Low-latency & memory control endpoints (/v1/*).
+	mux.HandleFunc("GET /v1/speakers", s.handleSpeakers)
 	mux.HandleFunc("POST /v1/tts", s.handleV1TTS)
 	mux.HandleFunc("POST /v1/prewarm", s.handleV1Prewarm)
 	mux.HandleFunc("POST /v1/unload", s.handleV1Unload)
@@ -126,7 +147,9 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			)
 		}()
 
-		if s.apiKey != "" && !(r.Method == http.MethodGet && r.URL.Path == "/version") {
+		isPublicProbe := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			(r.URL.Path == "/version" || r.URL.Path == "/health")
+		if s.apiKey != "" && !isPublicProbe {
 			if !s.authorize(r.Header.Get("Authorization")) {
 				writeJSONError(rw, http.StatusUnauthorized, "unauthorized")
 				return
@@ -165,6 +188,18 @@ func (w *statusResponseWriter) Write(p []byte) (int, error) {
 		w.wroteHeader = true
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+type healthResponse struct {
+	Status  string `json:"status"`
+	Version string `json:"version"`
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:  "ok",
+		Version: version.Version,
+	})
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
@@ -276,6 +311,10 @@ func (s *Server) handleAudioQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	text := q.Get("text")
+	if utf8.RuneCountInString(text) > s.maxAudioQueryRunes {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("text exceeds maximum length of %d runes", s.maxAudioQueryRunes))
+		return
+	}
 
 	styleID, err := parseRequiredStyleID(r, "speaker")
 	if err != nil {
@@ -413,6 +452,10 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "style_id is required")
 		return
 	}
+	if utf8.RuneCountInString(req.Text) > s.maxTextRunes {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("text exceeds maximum length of %d runes", s.maxTextRunes))
+		return
+	}
 	chunks := chunker.Split(req.Text, s.maxChunkRunes)
 	if len(chunks) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "text must not be empty")
@@ -458,6 +501,9 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 	zero := 0.0
 
 	for i, chunk := range chunks {
+		if err := r.Context().Err(); err != nil {
+			return
+		}
 		queryJSON, err := s.engine.CreateAudioQuery(chunk, styleID)
 		if err != nil {
 			writePoolOrEngineError(w, err)
@@ -486,19 +532,34 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		wavBytes, err := s.engine.Synthesis(patched, styleID, true)
-		if err != nil {
+		if err := r.Context().Err(); err != nil {
+			return
+		}
+		pcm, err := s.engine.RenderPCM(patched, styleID, true)
+		if errors.Is(err, core.ErrStyleNotFound) {
+			// Fall back to Synthesis for legacy talk-only VVM v1 models without StreamingTalkDomain.
+			wavBytes, synErr := s.engine.Synthesis(patched, styleID, true)
+			if synErr != nil {
+				writePoolOrEngineError(w, synErr)
+				return
+			}
+			var sr uint32
+			var ch, bps uint16
+			pcm, sr, ch, bps, err = ExtractPCMFromWAV(wavBytes)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("decode synthesized wav: %v", err))
+				return
+			}
+			if sr != core.NativeSamplingRate || ch != 1 || bps != 16 {
+				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("unexpected native synthesis format: %dHz %dch %dbit", sr, ch, bps))
+				return
+			}
+		} else if err != nil {
 			writePoolOrEngineError(w, err)
 			return
 		}
-
-		pcm, sr, ch, bps, err := ExtractPCMFromWAV(wavBytes)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("decode synthesized wav: %v", err))
-			return
-		}
-		if sr != core.NativeSamplingRate || ch != 1 || bps != 16 {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("unexpected native synthesis format: %dHz %dch %dbit", sr, ch, bps))
+		if len(pcm)%2 != 0 {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm)))
 			return
 		}
 		combinedPCM = append(combinedPCM, pcm...)
@@ -506,6 +567,9 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 
 	// Release the VVM slot lease before encoding audio bytes.
 	lease.Release()
+	if err := r.Context().Err(); err != nil {
+		return
+	}
 
 	if format == "wav" {
 		wavOut := EncodeWAV24kMono(combinedPCM)
@@ -594,6 +658,7 @@ func (s *Server) handleV1Unload(w http.ResponseWriter, r *http.Request) {
 type statusResponse struct {
 	Version         string `json:"version"`
 	CoreVersion     string `json:"core_version"`
+	Allocator       string `json:"allocator"`
 	CatalogVVMs     int    `json:"catalog_vvms"`
 	CatalogSpeakers int    `json:"catalog_speakers"`
 	pool.StatusSnapshot
@@ -603,6 +668,7 @@ func (s *Server) handleV1Status(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, statusResponse{
 		Version:         version.Version,
 		CoreVersion:     s.engine.Version(),
+		Allocator:       s.reclaimer.Allocator(),
 		CatalogVVMs:     s.catalog.VVMCount(),
 		CatalogSpeakers: s.catalog.SpeakerCount(),
 		StatusSnapshot:  s.pool.Status(),
@@ -686,6 +752,10 @@ func validateScales(speed, pitch, intonation, volume, pre, post float64) error {
 
 func writePoolOrEngineError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, context.Canceled):
+		return
+	case errors.Is(err, context.DeadlineExceeded):
+		writeJSONError(w, http.StatusGatewayTimeout, err.Error())
 	case errors.Is(err, pool.ErrStyleNotFound), errors.Is(err, core.ErrStyleNotFound), errors.Is(err, core.ErrModelNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, pool.ErrPoolExhausted), errors.Is(err, pool.ErrClosed), errors.Is(err, core.ErrClosed):

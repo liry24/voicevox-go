@@ -26,19 +26,19 @@ docker build --build-arg VVM_FILES="0.vvm 1.vvm 3.vvm" -t voicevox-go:custom .
 
 | Endpoint | Description |
 | :--- | :--- |
-| `GET /version`, `GET /core_versions`, `GET /engine_manifest` | Engine metadata (`/version` bypasses `VV_API_KEY`) |
-| `GET /speakers`, `GET /speaker_info` | Static speaker catalog (works with 0 models loaded) |
+| `GET /health`, `GET /version`, `GET /core_versions`, `GET /engine_manifest` | Health probe and engine metadata (`/health` and `/version` bypass `VV_API_KEY`) |
+| `GET /speakers`, `GET /v1/speakers`, `GET /speaker_info` | Static speaker catalog (works with 0 models loaded) |
 | `POST /audio_query`, `POST /synthesis` | Official compatible 2-step synthesis (24 kHz mono WAV) |
 | `POST /initialize_speaker`, `GET /is_initialized_speaker` | Explicit speaker load / state check |
 | `POST /v1/tts` | 1-roundtrip chunked synthesis (`length_prefixed_opus` or `wav`) |
 | `POST /v1/prewarm` | Proactive model load (`unclaimed: true \| false`) |
 | `POST /v1/unload` | Immediate unload + `jemalloc` `arena.4096.purge` |
-| `GET /v1/status` | Loaded VVM slots, remaining TTLs, RSS (MB), hit/reload counters |
+| `GET /v1/status` | Loaded VVM slots, remaining TTLs, active `allocator` (`jemalloc` / `glibc` / `go`), RSS (MB), hit/reload counters |
 
 ## Environment Variables
 
-- `VV_HOST` (default `""`), `VV_PORT` (default `50021`), `VV_API_KEY` (optional Bearer token)
-- `VV_CPU_NUM_THREADS` (default `2`), `VV_MAX_CHUNK_RUNES` (default `95`)
+- `VV_HOST` (default `""`), `VV_PORT` (falls back to `PORT`, default `50021`), `VV_API_KEY` (optional Bearer token)
+- `VV_CPU_NUM_THREADS` (default `2`), `VV_MAX_CHUNK_RUNES` (default `95`), `VV_MAX_TEXT_RUNES` (default `1000`), `VV_MAX_AUDIO_QUERY_RUNES` (defaults to `VV_MAX_CHUNK_RUNES`)
 - `VV_BASE_SLOTS` (`3`), `VV_MAX_SLOTS` (`5`), `VV_MAX_RSS_MB` (`2400`)
 - `VV_BASE_IDLE_TTL` (`300s`), `VV_BURST_IDLE_TTL` (`240s`), `VV_MIN_DWELL_TTL` (`90s`), `VV_UNCLAIMED_PREWARM_TTL` (`90s`)
 

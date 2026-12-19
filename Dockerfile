@@ -138,8 +138,7 @@ ENV LD_PRELOAD=libjemalloc.so.2 \
     VV_OPEN_JTALK_DIC_DIR=/usr/local/share/open_jtalk_dic_utf_8-1.11 \
     VV_MODELS_DIR=/var/lib/voicevox/models \
     VV_CPU_NUM_THREADS=2 \
-    VV_HOST="" \
-    VV_PORT=50021
+    VV_HOST=""
 
 USER voicevox
 EXPOSE 50021

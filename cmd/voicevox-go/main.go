@@ -55,6 +55,7 @@ func main() {
 	logger.Info("catalog scan complete",
 		"version", version.Version,
 		"core_version", synth.Version(),
+		"allocator", mem.Allocator(),
 		"models_dir", cfg.ModelsDir,
 		"vvms", cat.VVMCount(),
 		"speakers", cat.SpeakerCount(),
@@ -70,6 +71,7 @@ func main() {
 		MinDwellTTL:         cfg.MinDwellTTL,
 		UnclaimedPrewarmTTL: cfg.UnclaimedPrewarmTTL,
 		MaxRSSMB:            cfg.MaxRSSMB,
+		Logger:              logger,
 	})
 	defer func() {
 		if err := vvmPool.Close(); err != nil {
@@ -78,14 +80,16 @@ func main() {
 	}()
 
 	handler := server.NewHandler(server.Deps{
-		Catalog:       cat,
-		Pool:          vvmPool,
-		Engine:        synth,
-		OpusFactory:   opus.NewEncoder,
-		Reclaimer:     mem.DefaultReclaimer{},
-		APIKey:        cfg.APIKey,
-		MaxChunkRunes: cfg.MaxChunkRunes,
-		Logger:        logger,
+		Catalog:            cat,
+		Pool:               vvmPool,
+		Engine:             synth,
+		OpusFactory:        opus.NewEncoder,
+		Reclaimer:          mem.DefaultReclaimer{},
+		APIKey:             cfg.APIKey,
+		MaxChunkRunes:      cfg.MaxChunkRunes,
+		MaxTextRunes:       cfg.MaxTextRunes,
+		MaxAudioQueryRunes: cfg.MaxAudioQueryRunes,
+		Logger:             logger,
 	})
 
 	addr := net.JoinHostPort(cfg.Host, cfg.Port)
