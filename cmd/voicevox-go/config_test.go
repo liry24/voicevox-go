@@ -17,6 +17,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.BaseSlots != 3 || cfg.MaxSlots != 5 || cfg.MaxRSSMB != 2400 {
 		t.Fatalf("unexpected pool defaults: %+v", cfg)
 	}
+	if cfg.MaxChunkRunes != 95 || cfg.MaxTextRunes != 1000 || cfg.MaxAudioQueryRunes != 95 {
+		t.Fatalf("unexpected rune limit defaults: %+v", cfg)
+	}
 	if cfg.BaseIdleTTL != 300*time.Second || cfg.BurstIdleTTL != 240*time.Second ||
 		cfg.MinDwellTTL != 90*time.Second || cfg.UnclaimedPrewarmTTL != 90*time.Second {
 		t.Fatalf("unexpected TTL defaults: %+v", cfg)
@@ -27,6 +30,7 @@ func TestLoadConfigOverridesAndDurationFormats(t *testing.T) {
 	env := map[string]string{
 		"VV_HOST":                  "127.0.0.1",
 		"VV_PORT":                  "8080",
+		"PORT":                     "9090",
 		"VV_API_KEY":               "my-secret",
 		"VV_CPU_NUM_THREADS":       "4",
 		"VV_BASE_SLOTS":            "2",
@@ -37,6 +41,8 @@ func TestLoadConfigOverridesAndDurationFormats(t *testing.T) {
 		"VV_UNCLAIMED_PREWARM_TTL": "45s",
 		"VV_MAX_RSS_MB":            "0",
 		"VV_MAX_CHUNK_RUNES":       "90",
+		"VV_MAX_TEXT_RUNES":        "500",
+		"VV_MAX_AUDIO_QUERY_RUNES": "120",
 		"VV_LOG_LEVEL":             "debug",
 	}
 
@@ -47,7 +53,8 @@ func TestLoadConfigOverridesAndDurationFormats(t *testing.T) {
 	if cfg.Host != "127.0.0.1" || cfg.Port != "8080" || cfg.APIKey != "my-secret" {
 		t.Fatalf("unexpected server overrides: %+v", cfg)
 	}
-	if cfg.CPUNumThreads != 4 || cfg.BaseSlots != 2 || cfg.MaxSlots != 4 || cfg.MaxChunkRunes != 90 {
+	if cfg.CPUNumThreads != 4 || cfg.BaseSlots != 2 || cfg.MaxSlots != 4 ||
+		cfg.MaxChunkRunes != 90 || cfg.MaxTextRunes != 500 || cfg.MaxAudioQueryRunes != 120 {
 		t.Fatalf("unexpected numeric overrides: %+v", cfg)
 	}
 	if cfg.BaseIdleTTL != 180*time.Second || cfg.BurstIdleTTL != 2*time.Minute ||
@@ -63,6 +70,9 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 	badCases := []map[string]string{
 		{"VV_CPU_NUM_THREADS": "0"},
 		{"VV_PORT": "99999"},
+		{"PORT": "99999"},
+		{"VV_MAX_TEXT_RUNES": "0"},
+		{"VV_MAX_AUDIO_QUERY_RUNES": "0"},
 		{"VV_BASE_SLOTS": "4", "VV_MAX_SLOTS": "2"},
 		{"VV_BASE_IDLE_TTL": "0s"},
 		{"VV_BASE_IDLE_TTL": "invalid"},
@@ -73,5 +83,22 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		if _, err := LoadConfig(func(k string) string { return env[k] }); err == nil {
 			t.Fatalf("expected validation error for %v", env)
 		}
+	}
+}
+
+func TestLoadConfigPortFallbackAndAudioQueryTracking(t *testing.T) {
+	env := map[string]string{
+		"PORT":               "8081",
+		"VV_MAX_CHUNK_RUNES": "77",
+	}
+	cfg, err := LoadConfig(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadConfig PORT fallback: %v", err)
+	}
+	if cfg.Port != "8081" {
+		t.Fatalf("Port = %q, want 8081", cfg.Port)
+	}
+	if cfg.MaxAudioQueryRunes != 77 {
+		t.Fatalf("MaxAudioQueryRunes = %d, want 77 (tracking VV_MAX_CHUNK_RUNES)", cfg.MaxAudioQueryRunes)
 	}
 }

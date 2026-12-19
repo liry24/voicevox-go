@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -97,6 +98,9 @@ type fakeLoader struct {
 	idByPath    map[string]core.ModelID
 	loaded      map[core.ModelID]bool
 	loadDelay   time.Duration
+	unloadErr   func(core.ModelID) error
+	onLoad      func(path string)
+	onUnload    func(id core.ModelID)
 	loadCalls   atomic.Int32
 	unloadCalls atomic.Int32
 }
@@ -109,6 +113,9 @@ func newFakeLoader(idByPath map[string]core.ModelID) *fakeLoader {
 }
 
 func (l *fakeLoader) LoadVoiceModel(path string) (core.ModelID, error) {
+	if l.onLoad != nil {
+		l.onLoad(path)
+	}
 	if l.loadDelay > 0 {
 		time.Sleep(l.loadDelay)
 	}
@@ -124,9 +131,17 @@ func (l *fakeLoader) LoadVoiceModel(path string) (core.ModelID, error) {
 }
 
 func (l *fakeLoader) UnloadVoiceModel(id core.ModelID) error {
+	if l.onUnload != nil {
+		l.onUnload(id)
+	}
 	l.unloadCalls.Add(1)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.unloadErr != nil {
+		if err := l.unloadErr(id); err != nil {
+			return err
+		}
+	}
 	delete(l.loaded, id)
 	return nil
 }
@@ -152,6 +167,8 @@ func (r *fakeReclaimer) DropPageCache(string) error { return nil }
 func (r *fakeReclaimer) CurrentRSSMB() (float64, error) {
 	return float64(r.rssMB.Load()), nil
 }
+
+func (r *fakeReclaimer) Allocator() string { return "jemalloc" }
 
 func newTestCatalog(t *testing.T, count int) (*catalog.Catalog, map[string]core.ModelID) {
 	t.Helper()
@@ -429,5 +446,305 @@ func TestPoolExplicitAndDeferredUnload(t *testing.T) {
 	st := p.Status()
 	if st.Loads != 2 || st.Reloads != 1 {
 		t.Fatalf("expected loads=2 reloads=1, got loads=%d reloads=%d", st.Loads, st.Reloads)
+	}
+}
+
+func TestPoolUnloadFailureRetainsSlotAndAllowsRetry(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 4)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	reclaimer.rssMB.Store(2500) // Force eviction when loading 4th model.
+	clk := newFakeClock()
+
+	var failUnload atomic.Bool
+	boom := errors.New("unload failed")
+	loader.unloadErr = func(core.ModelID) error {
+		if failUnload.Load() {
+			return boom
+		}
+		return nil
+	}
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+
+	// 1. Explicit Unload failure retains slot and allows retry.
+	l0, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0.Release()
+
+	failUnload.Store(true)
+	res, err := p.Unload(false, []uint32{0})
+	if !errors.Is(err, boom) {
+		t.Fatalf("expected unload error %v, got %v", boom, err)
+	}
+	if len(res.Unloaded) != 0 {
+		t.Fatalf("expected no unloaded models on error, got %+v", res.Unloaded)
+	}
+	if loaded, _ := p.IsLoadedStyle(0); !loaded {
+		t.Fatal("expected style 0 to remain tracked after explicit unload failure")
+	}
+
+	failUnload.Store(false)
+	res, err = p.Unload(false, []uint32{0})
+	if err != nil || len(res.Unloaded) != 1 || res.Unloaded[0] != "0.vvm" {
+		t.Fatalf("retry Unload(0) = (%+v, %v), want 0.vvm unloaded", res, err)
+	}
+	if loaded, _ := p.IsLoadedStyle(0); loaded {
+		t.Fatal("expected style 0 unloaded on retry")
+	}
+
+	// 2. TTL expireSlot failure retains slot and reschedules timer for retry.
+	l0, err = p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0.Release()
+
+	failUnload.Store(true)
+	clk.Advance(cfg.BaseIdleTTL)
+	if loaded, _ := p.IsLoadedStyle(0); !loaded {
+		t.Fatal("expected style 0 to remain tracked after expireSlot unload failure")
+	}
+
+	failUnload.Store(false)
+	clk.Advance(cfg.BaseIdleTTL)
+	if loaded, _ := p.IsLoadedStyle(0); loaded {
+		t.Fatal("expected style 0 to expire on retried timer")
+	}
+
+	// 3. Deferred releaseLease unload failure retains slot and clears pendingUnload.
+	l0, err = p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err = p.Unload(false, []uint32{0})
+	if err != nil || len(res.Deferred) != 1 {
+		t.Fatalf("expected deferred unload for 0.vvm, got res=%+v err=%v", res, err)
+	}
+	failUnload.Store(true)
+	l0.Release()
+	if loaded, _ := p.IsLoadedStyle(0); !loaded {
+		t.Fatal("expected style 0 retained after deferred unload failure")
+	}
+	for _, s := range p.Status().Slots {
+		if s.VVM == "0.vvm" && s.PendingUnload {
+			t.Fatal("expected pendingUnload reset after deferred unload failure")
+		}
+	}
+
+	// 4. Eviction unload failure in loadModel retains victim slot and allows retry.
+	for i := uint32(1); i < 3; i++ {
+		lease, err := p.Acquire(ctx, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+	}
+	clk.Advance(cfg.MinDwellTTL + time.Second)
+	failUnload.Store(true)
+	if _, err := p.Acquire(ctx, 3); !errors.Is(err, boom) {
+		t.Fatalf("expected eviction unload error %v, got %v", boom, err)
+	}
+	if st := p.Status(); st.LoadedSlots != 3 {
+		t.Fatalf("expected 3 slots retained after eviction failure, got %d", st.LoadedSlots)
+	}
+
+	failUnload.Store(false)
+	l3, err := p.Acquire(ctx, 3)
+	if err != nil {
+		t.Fatalf("retry Acquire(3) after eviction failure: %v", err)
+	}
+	l3.Release()
+	if st := p.Status(); st.LoadedSlots != 3 {
+		t.Fatalf("expected 3 slots after successful retry eviction, got %d", st.LoadedSlots)
+	}
+}
+
+func TestPoolSingleflightContextCancellation(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 1)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+
+	loadStarted := make(chan struct{})
+	loadRelease := make(chan struct{})
+	var startOnce sync.Once
+	loader.onLoad = func(string) {
+		startOnce.Do(func() { close(loadStarted) })
+		<-loadRelease
+	}
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	// Caller A leads singleflight and completes once loadRelease closes.
+	aDone := make(chan error, 1)
+	go func() {
+		lease, err := p.Acquire(context.Background(), 0)
+		if err == nil {
+			lease.Release()
+		}
+		aDone <- err
+	}()
+	<-loadStarted
+
+	// Caller B (Acquire) joins singleflight and cancels early.
+	ctxB, cancelB := context.WithCancel(context.Background())
+	bDone := make(chan error, 1)
+	go func() {
+		_, err := p.Acquire(ctxB, 0)
+		bDone <- err
+	}()
+	cancelB()
+	select {
+	case err := <-bDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire caller B got %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Acquire caller B did not return promptly on context cancellation")
+	}
+
+	// Caller C (Prewarm) joins singleflight and cancels early.
+	ctxC, cancelC := context.WithCancel(context.Background())
+	cDone := make(chan error, 1)
+	go func() {
+		_, _, err := p.Prewarm(ctxC, []uint32{0}, false)
+		cDone <- err
+	}()
+	cancelC()
+	select {
+	case err := <-cDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Prewarm caller C got %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Prewarm caller C did not return promptly on context cancellation")
+	}
+
+	// Unblock load and verify caller A completes with exactly 1 LoadVoiceModel call.
+	close(loadRelease)
+	if err := <-aDone; err != nil {
+		t.Fatalf("Acquire caller A failed: %v", err)
+	}
+	if calls := loader.loadCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 LoadVoiceModel call, got %d", calls)
+	}
+}
+
+func TestPoolBurstPromotionOnUnload(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 4)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	reclaimer.rssMB.Store(1000) // Allow burst up to 5 slots.
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+	for i := uint32(0); i < 4; i++ {
+		lease, err := p.Acquire(ctx, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+	}
+
+	// Confirm 3.vvm started as a burst slot.
+	var burstBefore bool
+	for _, s := range p.Status().Slots {
+		if s.VVM == "3.vvm" {
+			burstBefore = s.IsBurst
+		}
+	}
+	if !burstBefore {
+		t.Fatal("expected 3.vvm to be marked isBurst=true when 4 slots are loaded")
+	}
+
+	// Unload one base slot (0.vvm); total drops to 3 (BaseSlots) so 3.vvm must be promoted immediately.
+	if _, err := p.Unload(false, []uint32{0}); err != nil {
+		t.Fatalf("Unload(0): %v", err)
+	}
+	for _, s := range p.Status().Slots {
+		if s.VVM == "3.vvm" && s.IsBurst {
+			t.Fatal("expected 3.vvm to be promoted (isBurst=false) immediately after unload dropped slots to BaseSlots")
+		}
+	}
+
+	// Advance past BurstIdleTTL (240s): 3.vvm must remain loaded until BaseIdleTTL (300s).
+	clk.Advance(cfg.BurstIdleTTL)
+	if loaded, _ := p.IsLoadedStyle(3); !loaded {
+		t.Fatal("expected promoted slot 3.vvm to survive past BurstIdleTTL")
+	}
+
+	clk.Advance(cfg.BaseIdleTTL - cfg.BurstIdleTTL)
+	if loaded, _ := p.IsLoadedStyle(3); loaded {
+		t.Fatal("expected promoted slot 3.vvm to expire at BaseIdleTTL")
+	}
+}
+
+func TestPoolCloseWaitsForInFlightUnload(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 1)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+
+	unloadStarted := make(chan struct{})
+	unloadRelease := make(chan struct{})
+	var startOnce sync.Once
+	loader.onUnload = func(core.ModelID) {
+		startOnce.Do(func() { close(unloadStarted) })
+		<-unloadRelease
+	}
+
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+
+	lease, err := p.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Release()
+
+	unloadDone := make(chan error, 1)
+	go func() {
+		_, err := p.Unload(false, []uint32{0})
+		unloadDone <- err
+	}()
+	<-unloadStarted
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- p.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before in-flight unload completed (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(unloadRelease)
+	if err := <-unloadDone; err != nil {
+		t.Fatalf("Unload failed: %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if calls := loader.unloadCalls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 UnloadVoiceModel call (no double-unload), got %d", calls)
 	}
 }

@@ -11,6 +11,7 @@ type Reclaimer interface {
 	Purge() error
 	DropPageCache(path string) error
 	CurrentRSSMB() (float64, error)
+	Allocator() string
 }
 
 // DefaultReclaimer delegates to platform-specific memory reclamation and RSS measurement.
@@ -29,6 +30,11 @@ func (DefaultReclaimer) DropPageCache(path string) error {
 // CurrentRSSMB returns the process resident set size in MiB.
 func (DefaultReclaimer) CurrentRSSMB() (float64, error) {
 	return CurrentRSSMB()
+}
+
+// Allocator reports the active native memory allocator name.
+func (DefaultReclaimer) Allocator() string {
+	return Allocator()
 }
 
 // parseStatmRSSBytes parses the second field (resident pages) of Linux /proc/self/statm.

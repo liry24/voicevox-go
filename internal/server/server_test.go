@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -22,12 +23,15 @@ import (
 )
 
 type stubEngine struct {
-	mu              sync.Mutex
-	idByPath        map[string]core.ModelID
-	loaded          map[core.ModelID]bool
-	seenQueries     []string
-	seenSyntheses   []string
-	synthesisChunks int
+	mu                 sync.Mutex
+	idByPath           map[string]core.ModelID
+	loaded             map[core.ModelID]bool
+	seenQueries        []string
+	seenSyntheses      []string
+	renderPCMCalls     int
+	synthesisCalls     int
+	renderPCMErr       error
+	onCreateAudioQuery func(callIndex int)
 }
 
 func (e *stubEngine) Version() string { return "0.17.1" }
@@ -58,8 +62,13 @@ func (e *stubEngine) IsLoadedVoiceModel(id core.ModelID) bool {
 
 func (e *stubEngine) CreateAudioQuery(text string, _ uint32) ([]byte, error) {
 	e.mu.Lock()
+	idx := len(e.seenQueries)
 	e.seenQueries = append(e.seenQueries, text)
+	cb := e.onCreateAudioQuery
 	e.mu.Unlock()
+	if cb != nil {
+		cb(idx)
+	}
 	return json.Marshal(map[string]any{
 		"accent_phrases":     []any{},
 		"speedScale":         1.0,
@@ -73,17 +82,21 @@ func (e *stubEngine) CreateAudioQuery(text string, _ uint32) ([]byte, error) {
 	})
 }
 
-func (e *stubEngine) Synthesis(audioQueryJSON []byte, _ uint32, _ bool) ([]byte, error) {
-	e.mu.Lock()
-	e.seenSyntheses = append(e.seenSyntheses, string(audioQueryJSON))
-	e.synthesisChunks++
-	e.mu.Unlock()
+func emitStubPCM() []byte {
 	// Emit 500 samples (1000 bytes) of 24kHz mono PCM so Opus encoder tests multi-frame + padding.
 	pcm := make([]byte, 1000)
 	for i := 0; i < 500; i++ {
 		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(i))
 	}
-	return EncodeWAV24kMono(pcm), nil
+	return pcm
+}
+
+func (e *stubEngine) Synthesis(audioQueryJSON []byte, _ uint32, _ bool) ([]byte, error) {
+	e.mu.Lock()
+	e.seenSyntheses = append(e.seenSyntheses, string(audioQueryJSON))
+	e.synthesisCalls++
+	e.mu.Unlock()
+	return EncodeWAV24kMono(emitStubPCM()), nil
 }
 
 func (e *stubEngine) TTS(text string, styleID uint32, upspeak bool) ([]byte, error) {
@@ -91,13 +104,17 @@ func (e *stubEngine) TTS(text string, styleID uint32, upspeak bool) ([]byte, err
 	return e.Synthesis(q, styleID, upspeak)
 }
 
-func (e *stubEngine) RenderPCM(query []byte, styleID uint32, upspeak bool) ([]byte, error) {
-	wav, err := e.Synthesis(query, styleID, upspeak)
-	if err != nil {
+func (e *stubEngine) RenderPCM(query []byte, _ uint32, _ bool) ([]byte, error) {
+	e.mu.Lock()
+	if e.renderPCMErr != nil {
+		err := e.renderPCMErr
+		e.mu.Unlock()
 		return nil, err
 	}
-	pcm, _, _, _, err := ExtractPCMFromWAV(wav)
-	return pcm, err
+	e.seenSyntheses = append(e.seenSyntheses, string(query))
+	e.renderPCMCalls++
+	e.mu.Unlock()
+	return emitStubPCM(), nil
 }
 
 func (e *stubEngine) Close() error { return nil }
@@ -109,6 +126,7 @@ type stubReclaimer struct {
 func (r *stubReclaimer) Purge() error                   { r.purgeCount++; return nil }
 func (r *stubReclaimer) DropPageCache(string) error     { return nil }
 func (r *stubReclaimer) CurrentRSSMB() (float64, error) { return 42.5, nil }
+func (r *stubReclaimer) Allocator() string              { return "jemalloc" }
 
 type stubOpusEncoder struct {
 	bitrate int
@@ -173,24 +191,43 @@ func setupTestServer(t *testing.T, apiKey string) (*httptest.Server, *stubEngine
 func TestSurfaceAAndSurfaceB(t *testing.T) {
 	ts, eng, _ := setupTestServer(t, "")
 
-	// 1. /speakers works with 0 VVMs loaded in RAM.
-	resp, err := http.Get(ts.URL + "/speakers")
+	// 1. /speakers and /v1/speakers work with 0 VVMs loaded in RAM.
+	for _, ep := range []string{"/speakers", "/v1/speakers"} {
+		resp, err := http.Get(ts.URL + ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("GET %s status = %d", ep, resp.StatusCode)
+		}
+		var speakers []catalog.Speaker
+		if err := json.NewDecoder(resp.Body).Decode(&speakers); err != nil {
+			resp.Body.Close()
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if len(speakers) != 1 || speakers[0].Styles[0].ID != 3 {
+			t.Fatalf("unexpected %s: %+v", ep, speakers)
+		}
+	}
+
+	// 1b. /health returns ok status and version.
+	hResp, err := http.Get(ts.URL + "/health")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /speakers status = %d", resp.StatusCode)
-	}
-	var speakers []catalog.Speaker
-	if err := json.NewDecoder(resp.Body).Decode(&speakers); err != nil {
+	var health healthResponse
+	if err := json.NewDecoder(hResp.Body).Decode(&health); err != nil {
+		hResp.Body.Close()
 		t.Fatal(err)
 	}
-	if len(speakers) != 1 || speakers[0].Styles[0].ID != 3 {
-		t.Fatalf("unexpected speakers: %+v", speakers)
+	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK || health.Status != "ok" || health.Version != version.Version {
+		t.Fatalf("GET /health = (%d, %+v), want (200, ok/%s)", hResp.StatusCode, health, version.Version)
 	}
 
-	// 2. /v1/status starts at 0 loaded slots.
+	// 2. /v1/status starts at 0 loaded slots and exposes allocator.
 	stResp, err := http.Get(ts.URL + "/v1/status")
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +237,7 @@ func TestSurfaceAAndSurfaceB(t *testing.T) {
 	if err := json.NewDecoder(stResp.Body).Decode(&st); err != nil {
 		t.Fatal(err)
 	}
-	if st.LoadedSlots != 0 || st.CatalogVVMs != 1 {
+	if st.LoadedSlots != 0 || st.CatalogVVMs != 1 || st.Allocator != "jemalloc" {
 		t.Fatalf("unexpected initial status: %+v", st)
 	}
 
@@ -279,7 +316,8 @@ func TestSurfaceAAndSurfaceB(t *testing.T) {
 	eng.mu.Lock()
 	eng.seenQueries = nil
 	eng.seenSyntheses = nil
-	eng.synthesisChunks = 0
+	eng.renderPCMCalls = 0
+	eng.synthesisCalls = 0
 	eng.mu.Unlock()
 
 	ttsPayload := `{"text":"これはテスト文です。二番目の文も続けます。","style_id":3,"pre_phoneme_length":0.25,"post_phoneme_length":0.35,"opus_bitrate":48000}`
@@ -295,8 +333,8 @@ func TestSurfaceAAndSurfaceB(t *testing.T) {
 	if ct := ttsResp.Header.Get("Content-Type"); ct != "application/x-length-prefixed-opus" {
 		t.Fatalf("unexpected Content-Type: %q", ct)
 	}
-	if eng.synthesisChunks != 2 {
-		t.Fatalf("expected 2 synthesized chunks, got %d", eng.synthesisChunks)
+	if eng.renderPCMCalls != 2 || eng.synthesisCalls != 0 {
+		t.Fatalf("expected renderPCMCalls=2 synthesisCalls=0, got render=%d syn=%d", eng.renderPCMCalls, eng.synthesisCalls)
 	}
 	// First chunk gets pre=0.25, post=0; second chunk gets pre=0, post=0.35.
 	if !strings.Contains(eng.seenSyntheses[0], `"prePhonemeLength":0.25`) || !strings.Contains(eng.seenSyntheses[0], `"postPhonemeLength":0`) {
@@ -364,11 +402,32 @@ func TestBearerAuthentication(t *testing.T) {
 		t.Fatalf("GET /version = (%d, %q), want (200, %q)", vResp.StatusCode, ver, version.Version)
 	}
 
-	// Unauthenticated /speakers -> 401.
-	unauthResp, _ := http.Get(ts.URL + "/speakers")
-	unauthResp.Body.Close()
-	if unauthResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without bearer token, got %d", unauthResp.StatusCode)
+	// /health (GET and HEAD) must be accessible without Authorization header.
+	hResp, err := http.Get(ts.URL + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /health = %d, want 200", hResp.StatusCode)
+	}
+	headReq, _ := http.NewRequest(http.MethodHead, ts.URL+"/health", nil)
+	headResp, err := http.DefaultClient.Do(headReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /health = %d, want 200", headResp.StatusCode)
+	}
+
+	// Unauthenticated /speakers and /v1/speakers -> 401.
+	for _, ep := range []string{"/speakers", "/v1/speakers"} {
+		unauthResp, _ := http.Get(ts.URL + ep)
+		unauthResp.Body.Close()
+		if unauthResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without bearer token for %s, got %d", ep, unauthResp.StatusCode)
+		}
 	}
 
 	// Wrong bearer token -> 401.
@@ -387,5 +446,159 @@ func TestBearerAuthentication(t *testing.T) {
 	okResp.Body.Close()
 	if okResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 with valid bearer token, got %d", okResp.StatusCode)
+	}
+}
+
+func TestV1TTSRenderPCMFallbackToSynthesis(t *testing.T) {
+	ts, eng, _ := setupTestServer(t, "")
+	eng.renderPCMErr = core.ErrStyleNotFound
+
+	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":3,"output_format":"wav"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/tts fallback status = %d body = %s", resp.StatusCode, string(body))
+	}
+	if eng.synthesisCalls != 1 {
+		t.Fatalf("expected 1 Synthesis fallback call, got %d", eng.synthesisCalls)
+	}
+	if _, sr, ch, bps, err := ExtractPCMFromWAV(body); err != nil || sr != 24000 || ch != 1 || bps != 16 {
+		t.Fatalf("unexpected fallback wav: sr=%d ch=%d bps=%d err=%v", sr, ch, bps, err)
+	}
+}
+
+func TestTextLengthLimits(t *testing.T) {
+	ts, _, _ := setupTestServer(t, "")
+
+	// setupTestServer sets MaxChunkRunes=20 (so MaxAudioQueryRunes defaults to 20) and MaxTextRunes defaults to 1000.
+	exactAQ := strings.Repeat("あ", 20)
+	respOK, err := http.Post(ts.URL+"/audio_query?text="+exactAQ+"&speaker=3", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("POST /audio_query with exact max runes status = %d, want 200", respOK.StatusCode)
+	}
+
+	tooLongAQ := strings.Repeat("あ", 21)
+	respBad, err := http.Post(ts.URL+"/audio_query?text="+tooLongAQ+"&speaker=3", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /audio_query over max runes status = %d, want 400", respBad.StatusCode)
+	}
+
+	exactTTS := fmt.Sprintf(`{"text":%q,"style_id":3,"output_format":"wav"}`, strings.Repeat("あ", DefaultMaxTextRunes))
+	ttsOK, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(exactTTS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttsOK.Body.Close()
+	if ttsOK.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/tts with exact max runes status = %d, want 200", ttsOK.StatusCode)
+	}
+
+	tooLongTTS := fmt.Sprintf(`{"text":%q,"style_id":3,"output_format":"wav"}`, strings.Repeat("あ", DefaultMaxTextRunes+1))
+	ttsBad, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(tooLongTTS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttsBad.Body.Close()
+	if ttsBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /v1/tts over max runes status = %d, want 400", ttsBad.StatusCode)
+	}
+}
+
+func TestV1TTSCancelsBetweenChunks(t *testing.T) {
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.0","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &stubEngine{
+		idByPath: map[string]core.ModelID{p0: id0},
+		loaded:   make(map[core.ModelID]bool),
+	}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+
+	h := NewHandler(Deps{
+		Catalog:       cat,
+		Pool:          p,
+		Engine:        eng,
+		Reclaimer:     &stubReclaimer{},
+		MaxChunkRunes: 10,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng.onCreateAudioQuery = func(idx int) {
+		if idx == 0 {
+			cancel()
+		}
+	}
+
+	body := `{"text":"これはテスト文です。二番目の文も続けます。三番目の文です。","style_id":3,"output_format":"wav"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(body)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if eng.renderPCMCalls != 0 {
+		t.Fatalf("expected 0 RenderPCM calls after cancel during chunk 0 query, got %d", eng.renderPCMCalls)
+	}
+	for _, s := range p.Status().Slots {
+		if s.InFlight != 0 {
+			t.Fatalf("expected slot lease released after cancel, got in_flight=%d", s.InFlight)
+		}
+	}
+
+	// Also verify cancel between chunk 0 render and chunk 1 start stops after 1 chunk.
+	eng.mu.Lock()
+	eng.seenQueries = nil
+	eng.seenSyntheses = nil
+	eng.renderPCMCalls = 0
+	eng.mu.Unlock()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	eng.onCreateAudioQuery = nil
+	eng.renderPCMErr = nil
+
+	// Cancel when chunk 1 query starts so only chunk 0 completes RenderPCM.
+	eng.onCreateAudioQuery = func(idx int) {
+		if idx == 1 {
+			cancel2()
+		}
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(body)).WithContext(ctx2)
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+
+	if eng.renderPCMCalls != 1 {
+		t.Fatalf("expected exactly 1 RenderPCM call before cancel on chunk 1, got %d", eng.renderPCMCalls)
+	}
+	for _, s := range p.Status().Slots {
+		if s.InFlight != 0 {
+			t.Fatalf("expected slot lease released after cancel on chunk 1, got in_flight=%d", s.InFlight)
+		}
 	}
 }

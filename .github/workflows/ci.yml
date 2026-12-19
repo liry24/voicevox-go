@@ -102,14 +102,17 @@ jobs:
             sleep 1
           done
 
-          # 1. Version & Engine Manifest
+          # 1. Health, Version & Engine Manifest
+          curl -fsS http://127.0.0.1:50021/health | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:50021/version | grep -q '0.0.0-smoke'
           curl -fsS http://127.0.0.1:50021/engine_manifest | grep -q '"default_sampling_rate":24000'
 
-          # 2. Zero-RAM /speakers & initial /v1/status (0 loaded slots)
+          # 2. Zero-RAM /speakers, /v1/speakers & initial /v1/status (0 loaded slots, jemalloc active)
           curl -fsS http://127.0.0.1:50021/speakers | grep -q '"ずんだもん"'
+          curl -fsS http://127.0.0.1:50021/v1/speakers | grep -q '"ずんだもん"'
           status_init=$(curl -fsS http://127.0.0.1:50021/v1/status)
           echo "$status_init" | grep -q '"loaded_slots":0'
+          echo "$status_init" | grep -q '"allocator":"jemalloc"'
 
           # 3. Prewarm unclaimed -> loaded
           curl -fsS -X POST http://127.0.0.1:50021/v1/prewarm \

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -76,6 +78,7 @@ type Config struct {
 	CohortWindow   time.Duration
 	CohortFloorTTL time.Duration
 	Clock          Clock
+	Logger         *slog.Logger
 }
 
 // DefaultConfig returns the specification's default pool parameters.
@@ -228,6 +231,7 @@ type Pool struct {
 	catalog   *catalog.Catalog
 	loader    ModelLoader
 	reclaimer mem.Reclaimer
+	logger    *slog.Logger
 
 	sf     singleflight.Group
 	loadMu sync.Mutex // serializes miss/admission/eviction decisions without blocking cache hits
@@ -252,11 +256,16 @@ func New(cat *catalog.Catalog, loader ModelLoader, reclaimer mem.Reclaimer, cfg 
 	if reclaimer == nil {
 		reclaimer = mem.DefaultReclaimer{}
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
 	return &Pool{
 		cfg:        cfg,
 		catalog:    cat,
 		loader:     loader,
 		reclaimer:  reclaimer,
+		logger:     logger,
 		slots:      make(map[core.ModelID]*slot),
 		unloading:  make(map[core.ModelID]chan struct{}),
 		everLoaded: make(map[core.ModelID]bool),
@@ -317,9 +326,7 @@ func (p *Pool) Acquire(ctx context.Context, styleID uint32) (*Lease, error) {
 		p.mu.Unlock()
 
 		directHit = false
-		_, err, _ := p.sf.Do(rec.ModelID.String(), func() (any, error) {
-			return nil, p.loadModel(rec, loadModeAcquire)
-		})
+		err := p.loadModelSingleflight(ctx, rec, loadModeAcquire)
 		if err != nil {
 			// If a concurrent Prewarm led the singleflight and gave up due to MinDwell,
 			// retry as Acquire which can evict even MinDwell-protected idle slots if needed.
@@ -429,9 +436,7 @@ func (p *Pool) prewarmOne(ctx context.Context, rec catalog.VVMRecord, styleIDs [
 		}
 		p.mu.Unlock()
 
-		_, err, _ := p.sf.Do(rec.ModelID.String(), func() (any, error) {
-			return nil, p.loadModel(rec, mode)
-		})
+		err := p.loadModelSingleflight(ctx, rec, mode)
 		if err != nil {
 			if errors.Is(err, errSkippedPoolBusy) {
 				p.mu.Lock()
@@ -450,19 +455,36 @@ func (p *Pool) prewarmOne(ctx context.Context, rec catalog.VVMRecord, styleIDs [
 
 		p.mu.Lock()
 		if s, loaded := p.slots[rec.ModelID]; loaded {
-			now := p.cfg.Clock.Now()
-			res := PrewarmResult{
-				VVM:        rec.FileName,
-				ModelID:    rec.ModelID.String(),
-				StyleIDs:   styleIDs,
-				Status:     "loaded",
-				TTLSeconds: max(0, s.expiresAt.Sub(now).Seconds()),
-				Unclaimed:  s.unclaimed,
+			if _, busy := p.unloading[rec.ModelID]; !busy {
+				now := p.cfg.Clock.Now()
+				res := PrewarmResult{
+					VVM:        rec.FileName,
+					ModelID:    rec.ModelID.String(),
+					StyleIDs:   styleIDs,
+					Status:     "loaded",
+					TTLSeconds: max(0, s.expiresAt.Sub(now).Seconds()),
+					Unclaimed:  s.unclaimed,
+				}
+				p.mu.Unlock()
+				return res, nil
 			}
-			p.mu.Unlock()
-			return res, nil
 		}
 		p.mu.Unlock()
+	}
+}
+
+func (p *Pool) loadModelSingleflight(ctx context.Context, rec catalog.VVMRecord, mode loadMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ch := p.sf.DoChan(rec.ModelID.String(), func() (any, error) {
+		return nil, p.loadModel(rec, mode)
+	})
+	select {
+	case res := <-ch:
+		return res.Err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -476,15 +498,15 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 			p.mu.Unlock()
 			return ErrClosed
 		}
-		if _, loaded := p.slots[rec.ModelID]; loaded {
-			p.mu.Unlock()
-			return nil
-		}
 		waitCh := p.unloading[rec.ModelID]
 		if waitCh != nil {
 			p.mu.Unlock()
 			<-waitCh
 			continue
+		}
+		if _, loaded := p.slots[rec.ModelID]; loaded {
+			p.mu.Unlock()
+			return nil
 		}
 
 		now := p.cfg.Clock.Now()
@@ -509,19 +531,28 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 		}
 
 		if needEviction {
-			victimID, victimCh, err := p.selectAndDetachVictimLocked(mode, now)
+			victimID, victimCh, err := p.selectVictimForUnloadLocked(mode, now)
 			if err != nil {
 				return err
 			}
 			unloadErr := p.loader.UnloadVoiceModel(victimID)
-			_ = p.reclaimer.Purge()
+			if unloadErr == nil {
+				_ = p.reclaimer.Purge()
+			}
 
 			p.mu.Lock()
+			if unloadErr == nil {
+				delete(p.slots, victimID)
+				p.evictions++
+				p.promoteBurstSlotsLocked(p.cfg.Clock.Now())
+			} else {
+				p.logger.Error("failed to unload victim VVM", "model_id", victimID.String(), "error", unloadErr)
+				if s, ok := p.slots[victimID]; ok && !p.closed {
+					p.rescheduleAfterUnloadFailureLocked(s, p.cfg.Clock.Now())
+				}
+			}
 			close(victimCh)
 			delete(p.unloading, victimID)
-			if unloadErr == nil {
-				p.evictions++
-			}
 			newCount := len(p.slots)
 			p.mu.Unlock()
 
@@ -580,7 +611,7 @@ func (p *Pool) rssAllowsBurst() bool {
 	return rss <= float64(p.cfg.MaxRSSMB)
 }
 
-func (p *Pool) selectAndDetachVictimLocked(mode loadMode, now time.Time) (core.ModelID, chan struct{}, error) {
+func (p *Pool) selectVictimForUnloadLocked(mode loadMode, now time.Time) (core.ModelID, chan struct{}, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -592,8 +623,11 @@ func (p *Pool) selectAndDetachVictimLocked(mode loadMode, now time.Time) (core.M
 	isPrewarm := mode != loadModeAcquire
 
 	// 1. Prefer idle slots past MinDwellTTL (strictly LRU).
-	for _, s := range p.slots {
+	for id, s := range p.slots {
 		if s.inFlight > 0 || s.pendingUnload {
+			continue
+		}
+		if _, busy := p.unloading[id]; busy {
 			continue
 		}
 		if now.Sub(s.loadedAt) < p.cfg.MinDwellTTL {
@@ -612,8 +646,11 @@ func (p *Pool) selectAndDetachVictimLocked(mode loadMode, now time.Time) (core.M
 
 	// 2. For real Acquire requests, fall back to idle unclaimed slots, then oldest idle slot.
 	if victim == nil {
-		for _, s := range p.slots {
+		for id, s := range p.slots {
 			if s.inFlight > 0 || s.pendingUnload || !s.unclaimed {
+				continue
+			}
+			if _, busy := p.unloading[id]; busy {
 				continue
 			}
 			if victim == nil || s.lastUsedAt.Before(victim.lastUsedAt) {
@@ -622,8 +659,11 @@ func (p *Pool) selectAndDetachVictimLocked(mode loadMode, now time.Time) (core.M
 		}
 	}
 	if victim == nil {
-		for _, s := range p.slots {
+		for id, s := range p.slots {
 			if s.inFlight > 0 || s.pendingUnload {
+				continue
+			}
+			if _, busy := p.unloading[id]; busy {
 				continue
 			}
 			if victim == nil || s.lastUsedAt.Before(victim.lastUsedAt) {
@@ -638,7 +678,6 @@ func (p *Pool) selectAndDetachVictimLocked(mode loadMode, now time.Time) (core.M
 
 	id := victim.record.ModelID
 	stopTimerLocked(victim)
-	delete(p.slots, id)
 	ch := make(chan struct{})
 	p.unloading[id] = ch
 	return id, ch, nil
@@ -658,23 +697,42 @@ func (p *Pool) releaseLease(modelID core.ModelID) {
 		p.mu.Unlock()
 		return
 	}
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 
 	if s.pendingUnload {
+		if _, busy := p.unloading[modelID]; busy {
+			p.mu.Unlock()
+			return
+		}
 		stopTimerLocked(s)
-		delete(p.slots, modelID)
 		ch := make(chan struct{})
 		p.unloading[modelID] = ch
 		p.mu.Unlock()
 
 		err := p.loader.UnloadVoiceModel(modelID)
-		_ = p.reclaimer.Purge()
+		if err == nil {
+			_ = p.reclaimer.Purge()
+		}
 
 		p.mu.Lock()
+		if err == nil {
+			delete(p.slots, modelID)
+			p.explicitUnloads++
+			p.promoteBurstSlotsLocked(p.cfg.Clock.Now())
+		} else {
+			p.logger.Error("failed deferred unload of VVM", "model_id", modelID.String(), "error", err)
+			if cur, ok := p.slots[modelID]; ok {
+				cur.pendingUnload = false
+				if !p.closed {
+					p.rescheduleAfterUnloadFailureLocked(cur, p.cfg.Clock.Now())
+				}
+			}
+		}
 		close(ch)
 		delete(p.unloading, modelID)
-		if err == nil {
-			p.explicitUnloads++
-		}
 		p.mu.Unlock()
 		return
 	}
@@ -738,6 +796,9 @@ func (p *Pool) Unload(all bool, styleIDs []uint32) (UnloadResult, error) {
 		if !ok {
 			continue
 		}
+		if _, busy := p.unloading[id]; busy {
+			continue
+		}
 		if s.inFlight > 0 {
 			s.pendingUnload = true
 			stopTimerLocked(s)
@@ -745,7 +806,6 @@ func (p *Pool) Unload(all bool, styleIDs []uint32) (UnloadResult, error) {
 			continue
 		}
 		stopTimerLocked(s)
-		delete(p.slots, id)
 		ch := make(chan struct{})
 		p.unloading[id] = ch
 		immediate = append(immediate, immediateTarget{
@@ -761,14 +821,22 @@ func (p *Pool) Unload(all bool, styleIDs []uint32) (UnloadResult, error) {
 	for _, tgt := range immediate {
 		err := p.loader.UnloadVoiceModel(tgt.id)
 		p.mu.Lock()
-		close(tgt.ch)
-		delete(p.unloading, tgt.id)
 		if err == nil {
+			delete(p.slots, tgt.id)
 			p.explicitUnloads++
 			unloaded = append(unloaded, tgt.fileName)
-		} else if firstErr == nil {
-			firstErr = err
+			p.promoteBurstSlotsLocked(p.cfg.Clock.Now())
+		} else {
+			p.logger.Error("failed to unload VVM", "model_id", tgt.id.String(), "error", err)
+			if s, ok := p.slots[tgt.id]; ok && !p.closed {
+				p.rescheduleAfterUnloadFailureLocked(s, p.cfg.Clock.Now())
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
+		close(tgt.ch)
+		delete(p.unloading, tgt.id)
 		p.mu.Unlock()
 	}
 
@@ -798,7 +866,8 @@ func (p *Pool) IsLoadedStyle(styleID uint32) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_, loaded := p.slots[rec.ModelID]
-	return loaded, nil
+	_, busy := p.unloading[rec.ModelID]
+	return loaded && !busy, nil
 }
 
 // Status returns a snapshot of loaded VVM slots, remaining TTLs, RSS, and counters.
@@ -863,6 +932,20 @@ func (p *Pool) Close() error {
 		return nil
 	}
 	p.closed = true
+	for _, s := range p.slots {
+		stopTimerLocked(s)
+	}
+	for len(p.unloading) > 0 {
+		waitChs := make([]chan struct{}, 0, len(p.unloading))
+		for _, ch := range p.unloading {
+			waitChs = append(waitChs, ch)
+		}
+		p.mu.Unlock()
+		for _, ch := range waitChs {
+			<-ch
+		}
+		p.mu.Lock()
+	}
 	ids := make([]core.ModelID, 0, len(p.slots))
 	for id, s := range p.slots {
 		stopTimerLocked(s)
@@ -898,6 +981,9 @@ func (p *Pool) touchCohortLocked(excludeID core.ModelID, now time.Time) {
 		if id == excludeID || o.pendingUnload || o.lastInferenceAt.IsZero() {
 			continue
 		}
+		if _, busy := p.unloading[id]; busy {
+			continue
+		}
 		if now.Sub(o.lastInferenceAt) > p.cfg.CohortWindow {
 			continue
 		}
@@ -905,6 +991,38 @@ func (p *Pool) touchCohortLocked(excludeID core.ModelID, now time.Time) {
 			p.scheduleIdleTimerLocked(o, now, p.cfg.CohortFloorTTL)
 		}
 	}
+}
+
+func (p *Pool) promoteBurstSlotsLocked(now time.Time) {
+	if p.closed || len(p.slots) > p.cfg.BaseSlots {
+		return
+	}
+	for id, s := range p.slots {
+		if !s.isBurst {
+			continue
+		}
+		s.isBurst = false
+		if s.inFlight > 0 || s.pendingUnload || s.unclaimed {
+			continue
+		}
+		if _, busy := p.unloading[id]; busy {
+			continue
+		}
+		newExpiresAt := s.lastUsedAt.Add(p.slotIdleTTL(s))
+		if newExpiresAt.After(s.expiresAt) {
+			if rem := newExpiresAt.Sub(now); rem > 0 {
+				p.scheduleIdleTimerLocked(s, now, rem)
+			}
+		}
+	}
+}
+
+func (p *Pool) rescheduleAfterUnloadFailureLocked(s *slot, now time.Time) {
+	rem := s.expiresAt.Sub(now)
+	if rem <= 0 {
+		rem = p.slotIdleTTL(s)
+	}
+	p.scheduleIdleTimerLocked(s, now, rem)
 }
 
 func (p *Pool) scheduleIdleTimerLocked(s *slot, now time.Time, ttl time.Duration) {
@@ -937,6 +1055,10 @@ func (p *Pool) expireSlot(modelID core.ModelID, gen uint64) {
 		p.mu.Unlock()
 		return
 	}
+	if _, busy := p.unloading[modelID]; busy {
+		p.mu.Unlock()
+		return
+	}
 	now := p.cfg.Clock.Now()
 	if now.Before(s.expiresAt) {
 		// Clock did not reach expiresAt (e.g. spurious timer); reschedule remaining TTL.
@@ -946,20 +1068,28 @@ func (p *Pool) expireSlot(modelID core.ModelID, gen uint64) {
 		return
 	}
 
-	s.timer = nil
-	delete(p.slots, modelID)
+	stopTimerLocked(s)
 	ch := make(chan struct{})
 	p.unloading[modelID] = ch
 	p.mu.Unlock()
 
 	err := p.loader.UnloadVoiceModel(modelID)
-	_ = p.reclaimer.Purge()
+	if err == nil {
+		_ = p.reclaimer.Purge()
+	}
 
 	p.mu.Lock()
+	if err == nil {
+		delete(p.slots, modelID)
+		p.evictions++
+		p.promoteBurstSlotsLocked(p.cfg.Clock.Now())
+	} else {
+		p.logger.Error("failed to expire VVM", "model_id", modelID.String(), "error", err)
+		if cur, ok := p.slots[modelID]; ok && !p.closed {
+			p.scheduleIdleTimerLocked(cur, p.cfg.Clock.Now(), p.slotIdleTTL(cur))
+		}
+	}
 	close(ch)
 	delete(p.unloading, modelID)
-	if err == nil {
-		p.evictions++
-	}
 	p.mu.Unlock()
 }

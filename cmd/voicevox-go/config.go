@@ -9,6 +9,7 @@ import (
 
 	"github.com/liry24/voicevox-go/internal/chunker"
 	"github.com/liry24/voicevox-go/internal/pool"
+	"github.com/liry24/voicevox-go/internal/server"
 )
 
 // Config holds all runtime parameters resolved from VV_* environment variables.
@@ -28,6 +29,8 @@ type Config struct {
 	UnclaimedPrewarmTTL time.Duration
 	MaxRSSMB            int
 	MaxChunkRunes       int
+	MaxTextRunes        int
+	MaxAudioQueryRunes  int
 	LogLevel            slog.Level
 }
 
@@ -49,6 +52,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		UnclaimedPrewarmTTL: pool.DefaultUnclaimedPrewarmTTL,
 		MaxRSSMB:            pool.DefaultMaxRSSMB,
 		MaxChunkRunes:       chunker.DefaultMaxRunes,
+		MaxTextRunes:        server.DefaultMaxTextRunes,
 		LogLevel:            slog.LevelInfo,
 	}
 
@@ -59,6 +63,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		p, err := strconv.Atoi(v)
 		if err != nil || p < 1 || p > 65535 {
 			return cfg, fmt.Errorf("invalid VV_PORT %q: must be 1..65535", v)
+		}
+		cfg.Port = v
+	} else if v := strings.TrimSpace(getenv("PORT")); v != "" {
+		p, err := strconv.Atoi(v)
+		if err != nil || p < 1 || p > 65535 {
+			return cfg, fmt.Errorf("invalid PORT %q: must be 1..65535", v)
 		}
 		cfg.Port = v
 	}
@@ -114,6 +124,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	if err := parsePositiveIntEnv(getenv, "VV_MAX_CHUNK_RUNES", &cfg.MaxChunkRunes, 10); err != nil {
+		return cfg, err
+	}
+	if err := parsePositiveIntEnv(getenv, "VV_MAX_TEXT_RUNES", &cfg.MaxTextRunes, 1); err != nil {
+		return cfg, err
+	}
+	cfg.MaxAudioQueryRunes = cfg.MaxChunkRunes
+	if err := parsePositiveIntEnv(getenv, "VV_MAX_AUDIO_QUERY_RUNES", &cfg.MaxAudioQueryRunes, 1); err != nil {
 		return cfg, err
 	}
 
