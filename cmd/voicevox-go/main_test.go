@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -218,4 +222,127 @@ func pickFreeTCPPort(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return port
+}
+
+func TestWorkerDrainKeepsBgCtxAliveUntilShutdownCompletes(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "0.vvm"), []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var style1 uint32
+	found := false
+	for _, e := range catalog.EmbeddedManifest().Entries {
+		if e.FileName == "1.vvm" && len(e.Speakers) > 0 && len(e.Speakers[0].Styles) > 0 {
+			style1 = e.Speakers[0].Styles[0].ID
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("failed to find style ID for 1.vvm in embedded manifest")
+	}
+
+	dlStarted := make(chan context.Context, 1)
+	dlRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(dlRelease) }) }
+	defer release()
+
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dlStarted <- r.Context()
+		select {
+		case <-dlRelease:
+			http.Error(w, "synthetic error", http.StatusInternalServerError)
+		case <-r.Context().Done():
+		}
+	}))
+	defer dlSrv.Close()
+
+	eng := &stubWorkerEngine{}
+	var stdout, stderr bytes.Buffer
+	ready := make(chan string, 1)
+	env := map[string]string{
+		"VV_HOST":                 "127.0.0.1",
+		"VV_PORT":                 pickFreeTCPPort(t),
+		"VV_MODELS_DIR":           dir,
+		"VV_LAZY_VVM_TIER":        "commercial",
+		"VV_LAZY_CACHE_DIR":       cacheDir,
+		"VV_VVM_BASE_URL":         dlSrv.URL,
+		"VV_ALLOW_EXIT_ON_UNLOAD": "true",
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithDeps(nil, func(k string) string { return env[k] }, nil, &stdout, &stderr, runtimeDeps{
+			NewEngine: func(core.Config) (core.Engine, error) { return eng, nil },
+			OnReady:   func(addr string) { ready <- addr },
+		})
+	}()
+	addr := <-ready
+
+	prewarmDone := make(chan int, 1)
+	go func() {
+		resp, err := http.Post("http://"+addr+"/v1/prewarm", "application/json",
+			strings.NewReader(fmt.Sprintf(`{"style_ids":[%d]}`, style1)))
+		if err != nil {
+			prewarmDone <- -1
+			return
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		prewarmDone <- resp.StatusCode
+	}()
+
+	dlCtx := <-dlStarted
+
+	// Trigger graceful drain while /v1/prewarm's background download is in flight.
+	unloadResp, err := http.Post("http://"+addr+"/v1/unload", "application/json", strings.NewReader(`{"all":true,"exit_when_idle":true}`))
+	if err != nil {
+		t.Fatalf("POST /v1/unload: %v", err)
+	}
+	uBody, _ := io.ReadAll(unloadResp.Body)
+	unloadResp.Body.Close()
+	if unloadResp.StatusCode != http.StatusOK || !strings.Contains(string(uBody), `"exiting":true`) {
+		t.Fatalf("unexpected unload response: status=%d body=%s", unloadResp.StatusCode, string(uBody))
+	}
+
+	// bgCtx must remain alive while srv.Shutdown waits for the in-flight request.
+	select {
+	case <-dlCtx.Done():
+		t.Fatal("bgCtx was canceled before in-flight request drained")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Worker must still be waiting for the in-flight request rather than returning early.
+	select {
+	case err := <-done:
+		t.Fatalf("worker exited before in-flight request completed: err=%v", err)
+	default:
+	}
+
+	release()
+	if status := <-prewarmDone; status != http.StatusInternalServerError {
+		t.Fatalf("prewarm status = %d, want 500 from synthetic download error (not premature cancel)", status)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("worker returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not exit after in-flight request completed")
+	}
+
+	// After drain completes, bgCtx must be canceled and synth.Close() must have executed.
+	select {
+	case <-dlCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected bgCtx canceled after shutdown completed")
+	}
+	if eng.closed.Load() != 1 {
+		t.Fatalf("expected synth.Close() called once, got %d", eng.closed.Load())
+	}
 }

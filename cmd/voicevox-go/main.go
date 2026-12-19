@@ -76,6 +76,7 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 			ModelsDir: cfg.ModelsDir,
 			Tier:      cfg.LazyVVMTier,
 			Inspector: deps.Inspector,
+			Logger:    errLogger,
 		})
 		if err != nil {
 			errLogger.Error("failed to build VVM catalog for --dump-speakers", "models_dir", cfg.ModelsDir, "tier", cfg.LazyVVMTier, "error", err)
@@ -130,6 +131,7 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		ModelsDir: cfg.ModelsDir,
 		Tier:      cfg.LazyVVMTier,
 		Inspector: deps.Inspector,
+		Logger:    logger,
 	})
 	if err != nil {
 		logger.Error("failed to build VVM catalog", "models_dir", cfg.ModelsDir, "tier", cfg.LazyVVMTier, "error", err)
@@ -151,8 +153,11 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		"cpu_num_threads", cfg.CPUNumThreads,
 	)
 
-	workerCtx, shutdownCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	shutdownCtx, shutdownCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer shutdownCancel()
+	// Keep background downloads/loads alive until HTTP drain completes or times out.
+	bgCtx, cancelBg := context.WithCancel(context.Background())
+	defer cancelBg()
 
 	cacheDir := ""
 	if cfg.LazyVVMTier != catalog.TierNone {
@@ -163,7 +168,7 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		CacheDir:      cacheDir,
 		MaxCacheBytes: int64(cfg.LazyCacheMaxMB) << 20,
 		BaseURL:       cfg.VVMBaseURL,
-		WorkerCtx:     workerCtx,
+		WorkerCtx:     bgCtx,
 		HTTPClient:    deps.HTTPClient,
 		Clock:         deps.Clock,
 		Logger:        logger,
@@ -183,7 +188,7 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		MaxRSSMB:            cfg.MaxRSSMB,
 		AcquireWaitTimeout:  cfg.AcquireWaitTimeout,
 		PathResolver:        store,
-		BaseContext:         workerCtx,
+		BaseContext:         bgCtx,
 		Logger:              logger,
 	})
 	defer func() {
@@ -258,7 +263,7 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 			defer ticker.Stop()
 			for {
 				select {
-				case <-workerCtx.Done():
+				case <-shutdownCtx.Done():
 					return
 				case <-ticker.C:
 					if srvHandler.TryDrainIfIdle(cfg.IdleExitTTL) {
@@ -288,18 +293,23 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 	select {
 	case err := <-errCh:
 		shutdownCancel()
+		cancelBg()
 		if err != nil {
 			logger.Error("server exited unexpectedly", "error", err)
 			return err
 		}
 		return nil
-	case <-workerCtx.Done():
+	case <-shutdownCtx.Done():
 		logger.Info("shutdown triggered; draining active requests")
 		srvHandler.BeginDrain()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelDrain()
+		if err := srv.Shutdown(drainCtx); err != nil {
 			logger.Error("http server shutdown error", "error", err)
+			cancelBg()
+			_ = srv.Close()
+		} else {
+			cancelBg()
 		}
 		<-errCh
 		return nil

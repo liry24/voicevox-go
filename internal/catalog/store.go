@@ -61,6 +61,7 @@ type cachedEntry struct {
 	path       string
 	sizeBytes  int64
 	lastUsedAt time.Time
+	verified   bool
 }
 
 type downloadJob struct {
@@ -86,6 +87,7 @@ type ModelStore struct {
 	mu            sync.Mutex
 	pinned        map[core.ModelID]string
 	cached        map[core.ModelID]*cachedEntry
+	verifying     map[core.ModelID]chan struct{}
 	inFlight      map[core.ModelID]*downloadJob
 	cachedBytes   int64
 	reservedBytes int64
@@ -140,6 +142,7 @@ func NewModelStore(cfg StoreConfig) (*ModelStore, error) {
 		logger:           logger,
 		pinned:           make(map[core.ModelID]string),
 		cached:           make(map[core.ModelID]*cachedEntry),
+		verifying:        make(map[core.ModelID]chan struct{}),
 		inFlight:         make(map[core.ModelID]*downloadJob),
 		isModelActive:    cfg.IsModelActive,
 	}
@@ -200,10 +203,12 @@ func (s *ModelStore) scanCacheDir(byCacheName map[string]VVMRecord) error {
 			s.logger.Warn("failed to stat cached VVM", "path", fullPath, "error", err)
 			continue
 		}
-		if err := verifyCachedFile(fullPath, fi.Size(), rec); err != nil {
-			s.logger.Warn("removing corrupt cached VVM", "file", name, "error", err)
+		// Only check file size at startup so cold-disk SHA-256 reads never delay Listen.
+		// Full SHA-256 verification runs lazily on first ResolvePath for each model.
+		if rec.SizeBytes > 0 && fi.Size() != rec.SizeBytes {
+			s.logger.Warn("removing size-mismatched cached VVM", "file", name, "actual_bytes", fi.Size(), "expected_bytes", rec.SizeBytes)
 			if rmErr := os.Remove(fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				s.logger.Warn("failed to remove corrupt cached VVM", "path", fullPath, "error", rmErr)
+				s.logger.Warn("failed to remove size-mismatched cached VVM", "path", fullPath, "error", rmErr)
 			}
 			continue
 		}
@@ -214,10 +219,19 @@ func (s *ModelStore) scanCacheDir(byCacheName map[string]VVMRecord) error {
 			path:       fullPath,
 			sizeBytes:  fi.Size(),
 			lastUsedAt: fi.ModTime(),
+			verified:   rec.SHA256 == "",
 		}
 		s.cachedBytes += fi.Size()
 	}
 	return nil
+}
+
+func verifyCachedFileOnDisk(path string, rec VVMRecord) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	return verifyCachedFile(path, fi.Size(), rec)
 }
 
 func verifyCachedFile(path string, size int64, rec VVMRecord) error {
@@ -265,18 +279,69 @@ func (s *ModelStore) ResolvePath(ctx context.Context, id core.ModelID) (string, 
 			return p, nil
 		}
 		if e, ok := s.cached[id]; ok {
-			e.lastUsedAt = s.now()
+			if e.verified {
+				e.lastUsedAt = s.now()
+				path := e.path
+				s.mu.Unlock()
+				if _, err := os.Stat(path); err == nil {
+					return path, nil
+				}
+				// Cached file disappeared externally; purge metadata and retry via download.
+				s.mu.Lock()
+				if cur, still := s.cached[id]; still && cur.path == path {
+					s.cachedBytes -= cur.sizeBytes
+					if s.cachedBytes < 0 {
+						s.cachedBytes = 0
+					}
+					delete(s.cached, id)
+				}
+				s.mu.Unlock()
+				continue
+			}
+
+			if waitCh, busy := s.verifying[id]; busy {
+				s.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}
+
+			waitCh := make(chan struct{})
+			s.verifying[id] = waitCh
 			path := e.path
+			rec, _ := s.catalog.LookupModel(id)
 			s.mu.Unlock()
-			if _, err := os.Stat(path); err == nil {
+
+			verifyErr := verifyCachedFileOnDisk(path, rec)
+
+			s.mu.Lock()
+			delete(s.verifying, id)
+			if verifyErr == nil {
+				if cur, still := s.cached[id]; still && cur.path == path {
+					cur.verified = true
+					cur.lastUsedAt = s.now()
+				}
+				close(waitCh)
+				s.mu.Unlock()
 				return path, nil
 			}
-			// Cached file disappeared externally; purge metadata and retry via download.
-			s.mu.Lock()
+			if !errors.Is(verifyErr, os.ErrNotExist) {
+				s.logger.Warn("removing corrupt cached VVM after lazy verification", "file", rec.FileName, "error", verifyErr)
+				if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					s.logger.Warn("failed to remove corrupt cached VVM", "path", path, "error", rmErr)
+				}
+			}
 			if cur, still := s.cached[id]; still && cur.path == path {
 				s.cachedBytes -= cur.sizeBytes
+				if s.cachedBytes < 0 {
+					s.cachedBytes = 0
+				}
 				delete(s.cached, id)
 			}
+			close(waitCh)
 			s.mu.Unlock()
 			continue
 		}
@@ -359,6 +424,7 @@ func (s *ModelStore) runDownload(rec VVMRecord, reserve int64, job *downloadJob)
 		path:       path,
 		sizeBytes:  fi.Size(),
 		lastUsedAt: s.now(),
+		verified:   true,
 	}
 	s.cachedBytes += fi.Size()
 	keep := rec.ModelID
@@ -473,6 +539,9 @@ func (s *ModelStore) evictOverCapLocked(keepID *core.ModelID) {
 			continue
 		}
 		if _, downloading := s.inFlight[id]; downloading {
+			continue
+		}
+		if _, verifying := s.verifying[id]; verifying {
 			continue
 		}
 		if s.isModelActive != nil && s.isModelActive(id) {

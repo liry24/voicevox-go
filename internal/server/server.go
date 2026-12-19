@@ -921,8 +921,11 @@ func validateScales(speed, pitch, intonation, volume, pre, post float64) error {
 
 func writePoolOrEngineError(w http.ResponseWriter, ctx context.Context, err error) {
 	switch {
-	case ctx.Err() != nil, errors.Is(err, context.Canceled):
+	case ctx.Err() != nil:
 		return
+	case errors.Is(err, context.Canceled), errors.Is(err, pool.ErrClosed), errors.Is(err, core.ErrClosed):
+		w.Header().Set("Connection", "close")
+		writeJSONCodeError(w, http.StatusServiceUnavailable, "worker_draining", "server is shutting down")
 	case errors.Is(err, context.DeadlineExceeded):
 		writeJSONError(w, http.StatusGatewayTimeout, err.Error())
 	case errors.Is(err, pool.ErrStyleNotFound), errors.Is(err, core.ErrStyleNotFound), errors.Is(err, core.ErrModelNotFound):
@@ -930,9 +933,6 @@ func writePoolOrEngineError(w http.ResponseWriter, ctx context.Context, err erro
 	case errors.Is(err, pool.ErrPoolExhausted):
 		w.Header().Set("Retry-After", "1")
 		writeJSONCodeError(w, http.StatusTooManyRequests, "pool_exhausted", "all VVM slots are busy")
-	case errors.Is(err, pool.ErrClosed), errors.Is(err, core.ErrClosed):
-		w.Header().Set("Connection", "close")
-		writeJSONCodeError(w, http.StatusServiceUnavailable, "worker_draining", "server is shutting down")
 	default:
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 	}

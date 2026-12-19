@@ -600,6 +600,47 @@ func TestPoolExhausted429AndClientCancel(t *testing.T) {
 	if w.Body.Len() != 0 {
 		t.Fatalf("expected empty body on canceled context, got %q", w.Body.String())
 	}
+
+	// Backend context.Canceled while client context is still active returns 503 worker_draining (never silent 200 OK).
+	wDrain := httptest.NewRecorder()
+	writePoolOrEngineError(wDrain, context.Background(), fmt.Errorf("download 1.vvm: %w", context.Canceled))
+	if wDrain.Code != http.StatusServiceUnavailable {
+		t.Fatalf("backend cancel status = %d, want 503", wDrain.Code)
+	}
+	if wDrain.Header().Get("Connection") != "close" {
+		t.Fatalf("backend cancel Connection = %q, want close", wDrain.Header().Get("Connection"))
+	}
+	var drainBody map[string]string
+	if err := json.Unmarshal(wDrain.Body.Bytes(), &drainBody); err != nil {
+		t.Fatalf("decode backend cancel body: %v raw=%q", err, wDrain.Body.String())
+	}
+	if drainBody["error"] != "worker_draining" {
+		t.Fatalf("backend cancel error = %q, want worker_draining", drainBody["error"])
+	}
+
+	// Also verify through an actual HTTP handler path (engine returns wrapped context.Canceled while client stays connected).
+	cancelEng := &stubEngine{
+		idByPath: idByPath,
+		loaded:   make(map[core.ModelID]bool),
+		onCreateAudioQuery: func(int) {
+			// handled via renderPCMErr below
+		},
+		renderPCMErr: fmt.Errorf("resolve model: %w", context.Canceled),
+	}
+	cancelPool := pool.New(cat, cancelEng, &stubReclaimer{}, pool.DefaultConfig())
+	defer cancelPool.Close()
+	cancelTS := httptest.NewServer(New(Deps{Catalog: cat, Pool: cancelPool, Engine: cancelEng}))
+	defer cancelTS.Close()
+
+	cResp, err := http.Post(cancelTS.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":0,"output_format":"length_prefixed_opus"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cBody, _ := io.ReadAll(cResp.Body)
+	cResp.Body.Close()
+	if cResp.StatusCode != http.StatusServiceUnavailable || !cResp.Close || !strings.Contains(string(cBody), `"worker_draining"`) {
+		t.Fatalf("HTTP backend cancel: status=%d close=%v body=%s", cResp.StatusCode, cResp.Close, string(cBody))
+	}
 }
 
 func TestDrainingAndExitWhenIdle(t *testing.T) {

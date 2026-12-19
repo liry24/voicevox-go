@@ -1,7 +1,9 @@
 package catalog
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,5 +275,28 @@ func TestBuildUsesManifestAndInspectsOnlyCustom(t *testing.T) {
 	}
 	if _, err := Build(BuildOptions{ModelsDir: missingDir, Tier: TierNone}); err == nil {
 		t.Fatal("expected error for missing ModelsDir when Tier is empty")
+	}
+}
+
+func TestBuildWarnsOnLocalManifestSizeMismatch(t *testing.T) {
+	dir := t.TempDir()
+	// Write a tiny stub 0.vvm whose size differs from the embedded manifest size_bytes.
+	if err := os.WriteFile(filepath.Join(dir, "0.vvm"), []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	if _, err := Build(BuildOptions{
+		ModelsDir: dir,
+		Tier:      TierNone,
+		Logger:    logger,
+	}); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	got := logBuf.String()
+	if !strings.Contains(got, `"level":"WARN"`) || !strings.Contains(got, `"0.vvm"`) || !strings.Contains(got, "size differs") {
+		t.Fatalf("expected size mismatch WARN log for 0.vvm, got %s", got)
 	}
 }

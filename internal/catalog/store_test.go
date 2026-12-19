@@ -58,14 +58,14 @@ func TestModelStoreStartupCleansTempAndCorruptFiles(t *testing.T) {
 	}
 	manifest, ids := testManifestWithPayloads(map[string][]byte{"0.vvm": data0, "1.vvm": data1, "2.vvm": []byte("cached-model-2")})
 
-	// Leave a stale .part file, a corrupt 2.vvm, and a valid 1.vvm in cacheDir.
+	// Leave a stale .part file, a size-mismatched 2.vvm, and a valid 1.vvm in cacheDir.
 	stalePart := filepath.Join(cacheDir, ".vvm-12345.part")
-	corruptVVM := filepath.Join(cacheDir, "2.vvm")
+	wrongSizeVVM := filepath.Join(cacheDir, "2.vvm")
 	validVVM := filepath.Join(cacheDir, "1.vvm")
 	if err := os.WriteFile(stalePart, []byte("partial"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(corruptVVM, []byte("wrong-content!"), 0o640); err != nil {
+	if err := os.WriteFile(wrongSizeVVM, []byte("short"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(validVVM, data1, 0o640); err != nil {
@@ -89,14 +89,18 @@ func TestModelStoreStartupCleansTempAndCorruptFiles(t *testing.T) {
 	if _, err := os.Stat(stalePart); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected stale .part removed, err=%v", err)
 	}
-	if _, err := os.Stat(corruptVVM); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected corrupt 2.vvm removed, err=%v", err)
+	if _, err := os.Stat(wrongSizeVVM); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected size-mismatched 2.vvm removed, err=%v", err)
 	}
 	if _, err := os.Stat(validVVM); err != nil {
 		t.Fatalf("expected valid 1.vvm kept, err=%v", err)
 	}
+	// Valid cached 1.vvm starts unverified until first ResolvePath.
+	if store.cached[ids["1.vvm"]].verified {
+		t.Fatal("expected cached 1.vvm to defer SHA-256 verification until first ResolvePath")
+	}
 
-	// Pinned 0.vvm and valid cached 1.vvm resolve immediately.
+	// Pinned 0.vvm resolves immediately; cached 1.vvm verifies lazily on first ResolvePath.
 	p0, err := store.ResolvePath(context.Background(), ids["0.vvm"])
 	if err != nil || p0 != filepath.Join(modelsDir, "0.vvm") {
 		t.Fatalf("ResolvePath(0.vvm) = (%q, %v)", p0, err)
@@ -104,6 +108,82 @@ func TestModelStoreStartupCleansTempAndCorruptFiles(t *testing.T) {
 	p1, err := store.ResolvePath(context.Background(), ids["1.vvm"])
 	if err != nil || p1 != validVVM {
 		t.Fatalf("ResolvePath(1.vvm) = (%q, %v)", p1, err)
+	}
+	if !store.cached[ids["1.vvm"]].verified {
+		t.Fatal("expected cached 1.vvm marked verified after first ResolvePath")
+	}
+}
+
+func TestModelStoreLazySHA256DetectsSameSizeCorruptionAndRedownloads(t *testing.T) {
+	payload := []byte("valid-model-1-payload")
+	tampered := []byte("BAD!!-model-1-payload")
+	if len(tampered) != len(payload) {
+		t.Fatal("tampered payload must have identical byte length")
+	}
+	manifest, ids := testManifestWithPayloads(map[string][]byte{"1.vvm": payload})
+
+	cacheDir := t.TempDir()
+	cachedPath := filepath.Join(cacheDir, "1.vvm")
+	if err := os.WriteFile(cachedPath, tampered, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var downloadCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloadCount.Add(1)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	cat, err := Build(BuildOptions{Tier: TierFull, Manifest: manifest})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewModelStore(StoreConfig{
+		Catalog:       cat,
+		CacheDir:      cacheDir,
+		MaxCacheBytes: 1 << 20,
+		BaseURL:       srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModelStore: %v", err)
+	}
+
+	// Same-size tampered file survives the fast size-only startup scan.
+	if _, err := os.Stat(cachedPath); err != nil {
+		t.Fatalf("expected same-size file to survive startup scan, err=%v", err)
+	}
+
+	// Concurrent first ResolvePath calls coalesce verification, remove tampered file, and re-download once.
+	const callers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p, err := store.ResolvePath(context.Background(), ids["1.vvm"])
+			if err != nil {
+				errs <- err
+				return
+			}
+			got, readErr := os.ReadFile(p)
+			if readErr != nil || string(got) != string(payload) {
+				errs <- errors.New("resolved file content mismatch after redownload")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent ResolvePath failed: %v", err)
+	}
+	if downloadCount.Load() != 1 {
+		t.Fatalf("downloadCount = %d, want 1", downloadCount.Load())
+	}
+	if !store.cached[ids["1.vvm"]].verified {
+		t.Fatal("expected re-downloaded 1.vvm to be marked verified")
 	}
 }
 

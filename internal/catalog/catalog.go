@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -68,6 +69,7 @@ type BuildOptions struct {
 	Tier      string
 	Inspector Inspector
 	Manifest  *Manifest
+	Logger    *slog.Logger
 }
 
 // Catalog holds the immutable startup speaker metadata index and style-to-VVM reverse lookup table.
@@ -143,12 +145,14 @@ func Build(opts BuildOptions) (*Catalog, error) {
 			}
 		} else {
 			var fileNames []string
+			entryByName := make(map[string]os.DirEntry, len(entries))
 			for _, entry := range entries {
 				if entry.IsDir() {
 					continue
 				}
 				if strings.EqualFold(filepath.Ext(entry.Name()), ".vvm") {
 					fileNames = append(fileNames, entry.Name())
+					entryByName[entry.Name()] = entry
 				}
 			}
 			sortVVMNames(fileNames)
@@ -158,6 +162,16 @@ func Build(opts BuildOptions) (*Catalog, error) {
 				localFiles[name] = struct{}{}
 
 				if me, ok := manifestByName[name]; ok {
+					if me.SizeBytes > 0 && opts.Logger != nil {
+						if fi, statErr := entryByName[name].Info(); statErr == nil && fi.Size() != me.SizeBytes {
+							opts.Logger.Warn("local VVM file size differs from embedded manifest",
+								"file", name,
+								"path", fullPath,
+								"actual_bytes", fi.Size(),
+								"manifest_bytes", me.SizeBytes,
+							)
+						}
+					}
 					modelID, err := core.ParseModelID(me.ModelID)
 					if err != nil {
 						return nil, fmt.Errorf("parse manifest model_id for %s: %w", name, err)
