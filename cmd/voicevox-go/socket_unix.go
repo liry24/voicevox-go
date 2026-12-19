@@ -34,7 +34,7 @@ func acquireUnixSocketLock(path string) (*unixSocketGuard, error) {
 	}
 
 	lockPath := path + ".lock"
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open unix socket lock %q: %w", lockPath, err)
 	}

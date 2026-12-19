@@ -212,43 +212,39 @@ func TestPoolElasticBurstAndRSSSuppression(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Load 3 base slots (styles 0, 1, 2).
-	for i := uint32(0); i < 3; i++ {
-		lease, err := p.Acquire(ctx, i)
-		if err != nil {
-			t.Fatalf("Acquire(%d): %v", i, err)
-		}
-		lease.Release()
+	// Load 1 base slot (style 0).
+	l0, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatalf("Acquire(0): %v", err)
 	}
+	l0.Release()
 
-	// Expand to 4th and 5th burst slots (styles 3, 4).
-	for i := uint32(3); i < 5; i++ {
-		lease, err := p.Acquire(ctx, i)
-		if err != nil {
-			t.Fatalf("Acquire(%d): %v", i, err)
-		}
-		lease.Release()
+	// Expand to 2nd burst slot (style 1).
+	l1, err := p.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatalf("Acquire(1): %v", err)
 	}
+	l1.Release()
 
 	st := p.Status()
-	if st.LoadedSlots != 5 {
-		t.Fatalf("LoadedSlots = %d, want 5", st.LoadedSlots)
+	if st.LoadedSlots != 2 {
+		t.Fatalf("LoadedSlots = %d, want 2", st.LoadedSlots)
 	}
 	if st.Evictions != 0 {
 		t.Fatalf("expected 0 evictions during burst, got %d", st.Evictions)
 	}
 
-	// Burst slot (4.vvm) should expire after BurstIdleTTL (240s), while base slots (0..2) remain until 300s!
-	clk.Advance(240 * time.Second)
+	// Burst slot (1.vvm) should expire after BurstIdleTTL (45s), while base slot (0.vvm) remains until 90s!
+	clk.Advance(45 * time.Second)
 	st = p.Status()
-	if st.LoadedSlots != 3 {
-		t.Fatalf("expected 3 slots remaining after burst TTL 240s, got %d", st.LoadedSlots)
+	if st.LoadedSlots != 1 {
+		t.Fatalf("expected 1 slot remaining after burst TTL 45s, got %d", st.LoadedSlots)
 	}
-	if reclaimer.purgeCalls.Load() != 2 {
-		t.Fatalf("expected 2 purges after 2 burst expirations, got %d", reclaimer.purgeCalls.Load())
+	if reclaimer.purgeCalls.Load() != 1 {
+		t.Fatalf("expected 1 purge after 1 burst expiration, got %d", reclaimer.purgeCalls.Load())
 	}
 
-	// Now simulate high RSS (> 2400 MB): 4th distinct model MUST evict instead of bursting!
+	// Now simulate high RSS (> 2400 MB): 2nd distinct model MUST evict instead of bursting!
 	reclaimer.rssMB.Store(2500)
 	lease, err := p.Acquire(ctx, 5)
 	if err != nil {
@@ -257,19 +253,19 @@ func TestPoolElasticBurstAndRSSSuppression(t *testing.T) {
 	lease.Release()
 
 	st = p.Status()
-	if st.LoadedSlots != 3 {
-		t.Fatalf("expected burst suppression to keep 3 slots, got %d", st.LoadedSlots)
+	if st.LoadedSlots != 1 {
+		t.Fatalf("expected burst suppression to keep 1 slot, got %d", st.LoadedSlots)
 	}
-	if st.Evictions != 3 {
-		t.Fatalf("expected 3 total evictions, got %d", st.Evictions)
+	if st.Evictions != 2 {
+		t.Fatalf("expected 2 total evictions, got %d", st.Evictions)
 	}
 }
 
 func TestPoolMinDwellAndPrewarmSemantics(t *testing.T) {
-	cat, idByPath := newTestCatalog(t, 4)
+	cat, idByPath := newTestCatalog(t, 2)
 	loader := newFakeLoader(idByPath)
 	reclaimer := &fakeReclaimer{}
-	reclaimer.rssMB.Store(2500) // Force capacity 3 so 4th requires eviction.
+	reclaimer.rssMB.Store(2500) // Force capacity 1 so 2nd requires eviction.
 	clk := newFakeClock()
 
 	cfg := DefaultConfig()
@@ -278,16 +274,14 @@ func TestPoolMinDwellAndPrewarmSemantics(t *testing.T) {
 	defer p.Close()
 
 	ctx := context.Background()
-	for i := uint32(0); i < 3; i++ {
-		lease, err := p.Acquire(ctx, i)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lease.Release()
+	lease, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
+	lease.Release()
 
-	// Prewarm style 3 immediately while all 3 slots are within MinDwell (90s).
-	results, _, err := p.Prewarm(ctx, []uint32{3}, true)
+	// Prewarm style 1 immediately while slot 0 is within MinDwell (30s).
+	results, _, err := p.Prewarm(ctx, []uint32{1}, true)
 	if err != nil {
 		t.Fatalf("Prewarm: %v", err)
 	}
@@ -295,9 +289,9 @@ func TestPoolMinDwellAndPrewarmSemantics(t *testing.T) {
 		t.Fatalf("expected skipped_pool_busy during MinDwell, got %+v", results)
 	}
 
-	// Advance past MinDwell (90s); now Prewarm can evict oldest slot (0.vvm).
-	clk.Advance(91 * time.Second)
-	results, _, err = p.Prewarm(ctx, []uint32{3}, true)
+	// Advance past MinDwell (30s); now Prewarm can evict oldest slot (0.vvm).
+	clk.Advance(31 * time.Second)
+	results, _, err = p.Prewarm(ctx, []uint32{1}, true)
 	if err != nil {
 		t.Fatalf("Prewarm after MinDwell: %v", err)
 	}
@@ -305,11 +299,11 @@ func TestPoolMinDwellAndPrewarmSemantics(t *testing.T) {
 		t.Fatalf("expected loaded unclaimed, got %+v", results[0])
 	}
 
-	// Unclaimed prewarm slot expires after 90s if never inferred.
-	clk.Advance(90 * time.Second)
-	loaded, err := p.IsLoadedStyle(3)
+	// Unclaimed prewarm slot expires after 30s if never inferred.
+	clk.Advance(30 * time.Second)
+	loaded, err := p.IsLoadedStyle(1)
 	if err != nil || loaded {
-		t.Fatalf("expected unclaimed prewarm slot to expire at 90s, loaded=%v err=%v", loaded, err)
+		t.Fatalf("expected unclaimed prewarm slot to expire at 30s, loaded=%v err=%v", loaded, err)
 	}
 }
 
@@ -326,35 +320,71 @@ func TestPoolCohortFloorTouch(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Infer style 0 at t=0 -> expires at t=300s.
+	// Infer style 0 at t=0 -> expires at t=90s.
 	l0, err := p.Acquire(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	l0.Release()
 
-	// Advance 240s: style 0 has 60s left (< 120s floor), lastInferenceAt is 240s ago (<= 10m cohort window).
-	clk.Advance(240 * time.Second)
+	// Advance 60s: style 0 has 30s left (< 45s floor), lastInferenceAt is 60s ago (<= 10m cohort window).
+	clk.Advance(60 * time.Second)
 
-	// Infer style 1 -> style 0 should be floor-touched to 120s (t=360s)!
+	// Infer style 1 -> style 0 should be floor-touched to 45s (t=105s)!
 	l1, err := p.Acquire(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	l1.Release()
 
-	// Advance 70s (to t=310s): without floor touch, style 0 would have expired at 300s!
-	clk.Advance(70 * time.Second)
+	// Advance 40s (to t=100s): without floor touch, style 0 would have expired at 90s!
+	clk.Advance(40 * time.Second)
 	loaded, err := p.IsLoadedStyle(0)
 	if err != nil || !loaded {
-		t.Fatalf("expected style 0 to survive past 300s due to cohort floor touch, loaded=%v err=%v", loaded, err)
+		t.Fatalf("expected style 0 to survive past 90s due to cohort floor touch, loaded=%v err=%v", loaded, err)
 	}
 
-	// Advance another 50s (to t=360s): style 0 expires now.
-	clk.Advance(50 * time.Second)
+	// Advance another 5s (to t=105s): style 0 expires now.
+	clk.Advance(5 * time.Second)
 	loaded, err = p.IsLoadedStyle(0)
 	if err != nil || loaded {
-		t.Fatalf("expected style 0 to expire at t=360s, loaded=%v", loaded)
+		t.Fatalf("expected style 0 to expire at t=105s, loaded=%v", loaded)
+	}
+
+	// CohortFloorTTL larger than a burst slot's BurstIdleTTL must be capped at BurstIdleTTL.
+	clkCap := newFakeClock()
+	cfgCap := DefaultConfig()
+	cfgCap.Clock = clkCap
+	cfgCap.CohortFloorTTL = 120 * time.Second
+	pCap := New(cat, newFakeLoader(idByPath), &fakeReclaimer{}, cfgCap)
+	defer pCap.Close()
+
+	c0, err := pCap.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c0.Release()
+	c1, err := pCap.Acquire(ctx, 1) // burst slot (expires at t=45s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.Release()
+
+	clkCap.Advance(30 * time.Second) // burst slot has 15s left
+	c0b, err := pCap.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c0b.Release()
+
+	// Even with CohortFloorTTL=120s, burst slot 1 must be capped to BurstIdleTTL (45s from touch = t=75s).
+	clkCap.Advance(44 * time.Second) // t=74s
+	if loaded, _ := pCap.IsLoadedStyle(1); !loaded {
+		t.Fatal("expected burst slot 1 to remain loaded at t=74s")
+	}
+	clkCap.Advance(1 * time.Second) // t=75s
+	if loaded, _ := pCap.IsLoadedStyle(1); loaded {
+		t.Fatal("expected burst slot 1 cohort touch capped at BurstIdleTTL (45s)")
 	}
 }
 
@@ -540,30 +570,23 @@ func TestPoolUnloadFailureRetainsSlotAndAllowsRetry(t *testing.T) {
 	}
 
 	// 4. Eviction unload failure in loadModel retains victim slot and allows retry.
-	for i := uint32(1); i < 3; i++ {
-		lease, err := p.Acquire(ctx, i)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lease.Release()
-	}
 	clk.Advance(cfg.MinDwellTTL + time.Second)
 	failUnload.Store(true)
-	if _, err := p.Acquire(ctx, 3); !errors.Is(err, boom) {
+	if _, err := p.Acquire(ctx, 1); !errors.Is(err, boom) {
 		t.Fatalf("expected eviction unload error %v, got %v", boom, err)
 	}
-	if st := p.Status(); st.LoadedSlots != 3 {
-		t.Fatalf("expected 3 slots retained after eviction failure, got %d", st.LoadedSlots)
+	if st := p.Status(); st.LoadedSlots != 1 {
+		t.Fatalf("expected 1 slot retained after eviction failure, got %d", st.LoadedSlots)
 	}
 
 	failUnload.Store(false)
-	l3, err := p.Acquire(ctx, 3)
+	l1, err := p.Acquire(ctx, 1)
 	if err != nil {
-		t.Fatalf("retry Acquire(3) after eviction failure: %v", err)
+		t.Fatalf("retry Acquire(1) after eviction failure: %v", err)
 	}
-	l3.Release()
-	if st := p.Status(); st.LoadedSlots != 3 {
-		t.Fatalf("expected 3 slots after successful retry eviction, got %d", st.LoadedSlots)
+	l1.Release()
+	if st := p.Status(); st.LoadedSlots != 1 {
+		t.Fatalf("expected 1 slot after successful retry eviction, got %d", st.LoadedSlots)
 	}
 }
 
@@ -642,10 +665,10 @@ func TestPoolSingleflightContextCancellation(t *testing.T) {
 }
 
 func TestPoolBurstPromotionOnUnload(t *testing.T) {
-	cat, idByPath := newTestCatalog(t, 4)
+	cat, idByPath := newTestCatalog(t, 2)
 	loader := newFakeLoader(idByPath)
 	reclaimer := &fakeReclaimer{}
-	reclaimer.rssMB.Store(1000) // Allow burst up to 5 slots.
+	reclaimer.rssMB.Store(1000) // Allow burst up to 2 slots.
 	clk := newFakeClock()
 
 	cfg := DefaultConfig()
@@ -654,7 +677,7 @@ func TestPoolBurstPromotionOnUnload(t *testing.T) {
 	defer p.Close()
 
 	ctx := context.Background()
-	for i := uint32(0); i < 4; i++ {
+	for i := uint32(0); i < 2; i++ {
 		lease, err := p.Acquire(ctx, i)
 		if err != nil {
 			t.Fatal(err)
@@ -662,36 +685,36 @@ func TestPoolBurstPromotionOnUnload(t *testing.T) {
 		lease.Release()
 	}
 
-	// Confirm 3.vvm started as a burst slot.
+	// Confirm 1.vvm started as a burst slot.
 	var burstBefore bool
 	for _, s := range p.Status().Slots {
-		if s.VVM == "3.vvm" {
+		if s.VVM == "1.vvm" {
 			burstBefore = s.IsBurst
 		}
 	}
 	if !burstBefore {
-		t.Fatal("expected 3.vvm to be marked isBurst=true when 4 slots are loaded")
+		t.Fatal("expected 1.vvm to be marked isBurst=true when 2 slots are loaded")
 	}
 
-	// Unload one base slot (0.vvm); total drops to 3 (BaseSlots) so 3.vvm must be promoted immediately.
+	// Unload base slot (0.vvm); total drops to 1 (BaseSlots) so 1.vvm must be promoted immediately.
 	if _, err := p.Unload(false, []uint32{0}); err != nil {
 		t.Fatalf("Unload(0): %v", err)
 	}
 	for _, s := range p.Status().Slots {
-		if s.VVM == "3.vvm" && s.IsBurst {
-			t.Fatal("expected 3.vvm to be promoted (isBurst=false) immediately after unload dropped slots to BaseSlots")
+		if s.VVM == "1.vvm" && s.IsBurst {
+			t.Fatal("expected 1.vvm to be promoted (isBurst=false) immediately after unload dropped slots to BaseSlots")
 		}
 	}
 
-	// Advance past BurstIdleTTL (240s): 3.vvm must remain loaded until BaseIdleTTL (300s).
+	// Advance past BurstIdleTTL (45s): 1.vvm must remain loaded until BaseIdleTTL (90s).
 	clk.Advance(cfg.BurstIdleTTL)
-	if loaded, _ := p.IsLoadedStyle(3); !loaded {
-		t.Fatal("expected promoted slot 3.vvm to survive past BurstIdleTTL")
+	if loaded, _ := p.IsLoadedStyle(1); !loaded {
+		t.Fatal("expected promoted slot 1.vvm to survive past BurstIdleTTL")
 	}
 
 	clk.Advance(cfg.BaseIdleTTL - cfg.BurstIdleTTL)
-	if loaded, _ := p.IsLoadedStyle(3); loaded {
-		t.Fatal("expected promoted slot 3.vvm to expire at BaseIdleTTL")
+	if loaded, _ := p.IsLoadedStyle(1); loaded {
+		t.Fatal("expected promoted slot 1.vvm to expire at BaseIdleTTL")
 	}
 }
 

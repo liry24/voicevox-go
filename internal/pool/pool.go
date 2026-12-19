@@ -18,15 +18,15 @@ import (
 )
 
 const (
-	DefaultBaseSlots           = 3
-	DefaultMaxSlots            = 5
-	DefaultBaseIdleTTL         = 300 * time.Second
-	DefaultBurstIdleTTL        = 240 * time.Second
-	DefaultMinDwellTTL         = 90 * time.Second
-	DefaultUnclaimedPrewarmTTL = 90 * time.Second
+	DefaultBaseSlots           = 1
+	DefaultMaxSlots            = 2
+	DefaultBaseIdleTTL         = 90 * time.Second
+	DefaultBurstIdleTTL        = 45 * time.Second
+	DefaultMinDwellTTL         = 30 * time.Second
+	DefaultUnclaimedPrewarmTTL = 30 * time.Second
 	DefaultMaxRSSMB            = 2400
 	DefaultCohortWindow        = 10 * time.Minute
-	DefaultCohortFloorTTL      = 120 * time.Second
+	DefaultCohortFloorTTL      = 45 * time.Second
 	DefaultAcquireWaitTimeout  = 2 * time.Second
 )
 
@@ -245,7 +245,7 @@ const (
 	loadModePrewarmUnclaimed
 )
 
-// Pool manages elastic 3->5 VVM slot residency, TTL eviction, MinDwell protection,
+// Pool manages elastic 1->2 VVM slot residency, TTL eviction, MinDwell protection,
 // cohort floor-touching, and singleflight load coalescing.
 type Pool struct {
 	cfg       Config
@@ -1292,8 +1292,9 @@ func (p *Pool) touchCohortLocked(excludeID core.ModelID, now time.Time) {
 		if now.Sub(o.lastInferenceAt) > p.cfg.CohortWindow {
 			continue
 		}
-		if o.expiresAt.Sub(now) < p.cfg.CohortFloorTTL {
-			p.scheduleIdleTimerLocked(o, now, p.cfg.CohortFloorTTL)
+		floor := min(p.cfg.CohortFloorTTL, p.slotIdleTTL(o))
+		if o.expiresAt.Sub(now) < floor {
+			p.scheduleIdleTimerLocked(o, now, floor)
 		}
 	}
 }
