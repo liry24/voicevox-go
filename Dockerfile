@@ -24,13 +24,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && echo "${VVM_TERMS_SHA256}  /out/licenses/TERMS.txt" | sha256sum -c -
 
 # ------------------------------------------------------------------------------
-# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.1)
+# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.2)
 # ------------------------------------------------------------------------------
 FROM debian:trixie-slim AS libs-downloader
 
-ARG CORE_VERSION=v0.17.1-liry.1
-ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.1/voicevox_core-linux-x64-v0.17.1-liry.1.tar.gz"
-ARG CORE_SHA256="a19dd2264b4f4618f12d70073c05bd647bf8c7fd2e7918c15e57828dd2efe714"
+ARG CORE_VERSION=v0.17.1-liry.2
+ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.2/voicevox_core-linux-x64-v0.17.1-liry.2.tar.gz"
+ARG CORE_SHA256="399e89a23ed5740aee0d715558a2dc8fc6498e753e4b5e39998251da87d25322"
 
 ENV ORT_URL="https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz"
 ENV ORT_SHA256="0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb"
@@ -114,6 +114,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libopus0 \
       libjemalloc2 \
     && rm -rf /var/lib/apt/lists/* \
+    && JEMALLOC_PATH="$(find /usr/lib -maxdepth 2 -name 'libjemalloc.so.2' | head -n 1)" \
+    && test -n "${JEMALLOC_PATH}" \
+    && ln -sf "${JEMALLOC_PATH}" /usr/local/lib/libjemalloc.so.2 \
     && useradd -r -u 10001 -s /usr/sbin/nologin voicevox \
     && mkdir -p /var/cache/voicevox/models \
     && chown -R voicevox:voicevox /var/cache/voicevox \
@@ -127,7 +130,7 @@ COPY --from=libs-downloader /out/licenses/ONNXRUNTIME_TERMS.txt /usr/share/licen
 COPY --from=libs-downloader /out/licenses/VOICEVOX_CORE_LICENSE /usr/share/licenses/voicevox-go/VOICEVOX_CORE_LICENSE
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/voicevox-go/
 
-# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.1)
+# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.2)
 COPY --from=libs-downloader /out/lib/ /usr/local/lib/
 RUN ldconfig
 
@@ -137,8 +140,9 @@ COPY --from=vvm-downloader /out/models/ /var/lib/voicevox/models/
 # Layer 5 (topmost): Go binary (~12 MB)
 COPY --from=builder /out/voicevox-go /usr/local/bin/voicevox-go
 
-ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
     MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
+    GOMEMLIMIT=128MiB \
     VV_ONNXRUNTIME_PATH=/usr/local/lib/libvoicevox_onnxruntime.so.1.23.2 \
     VV_OPEN_JTALK_DIC_DIR=/usr/local/share/open_jtalk_dic_utf_8-1.11 \
     VV_MODELS_DIR=/var/lib/voicevox/models \
@@ -149,7 +153,9 @@ ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
     VV_CORE_GLOBAL_THREADS=2 \
     VV_CORE_TALK_ONLY=true \
     VV_CORE_LAZY_JTALK=true \
-    VV_CORE_PURGE_JTALK_ON_EMPTY=true
+    VV_CORE_PURGE_JTALK_ON_EMPTY=true \
+    VV_CORE_DECODE_CHUNK_FRAMES=250 \
+    VV_CORE_PURGE_ALLOCATOR=true
 
 USER voicevox
 EXPOSE 50021

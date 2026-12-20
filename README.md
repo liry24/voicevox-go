@@ -1,6 +1,6 @@
 # voicevox-go
 
-Lightweight Go (CGO) VOICEVOX inference server built directly on `liry24/voicevox_core` `v0.17.1-liry.1` (C ABI `0.17.1` compatible) with zero-RAM startup catalog scanning, elastic VVM slot pooling (`1 -> 2`), lazy Open JTalk purge, immediate `jemalloc` RSS reclamation, official compatible endpoints, and a 1-roundtrip 24 kHz Opus / WAV API.
+Lightweight Go (CGO) VOICEVOX inference server built directly on `liry24/voicevox_core` `v0.17.1-liry.2` (C ABI `0.17.1` compatible) with zero-RAM startup catalog scanning, elastic VVM slot pooling (`1 -> 2`), lazy Open JTalk purge, immediate `jemalloc` RSS reclamation, official compatible endpoints, and a 1-roundtrip 24 kHz Opus / WAV API.
 
 ## Quick Start (Docker / GHCR)
 

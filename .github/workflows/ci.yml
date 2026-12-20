@@ -49,11 +49,11 @@ jobs:
           tar -xzf /tmp/ort.tgz -C /tmp/ort
           sudo cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
 
-          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.1/voicevox_core-linux-x64-v0.17.1-liry.1.tar.gz" -o /tmp/core.tar.gz
-          echo "a19dd2264b4f4618f12d70073c05bd647bf8c7fd2e7918c15e57828dd2efe714  /tmp/core.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.2/voicevox_core-linux-x64-v0.17.1-liry.2.tar.gz" -o /tmp/core.tar.gz
+          echo "399e89a23ed5740aee0d715558a2dc8fc6498e753e4b5e39998251da87d25322  /tmp/core.tar.gz" | sha256sum -c -
           tar -xzf /tmp/core.tar.gz -C /tmp/core
-          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.1/include/voicevox_core.h /usr/local/include/voicevox_core.h
-          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.1/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.2/include/voicevox_core.h /usr/local/include/voicevox_core.h
+          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.2/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
           sudo ldconfig
           rm -rf /tmp/ort.tgz /tmp/core.tar.gz /tmp/ort /tmp/core
 
