@@ -214,6 +214,11 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		Clock:              deps.Clock,
 		Logger:             logger,
 	})
+	defer func() {
+		if err := srvHandler.Close(); err != nil {
+			logger.Error("failed to close HTTP server resources", "error", err)
+		}
+	}()
 
 	var ln net.Listener
 	var network string
