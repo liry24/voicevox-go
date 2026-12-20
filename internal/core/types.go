@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -118,6 +120,14 @@ type Engine interface {
 	Close() error
 }
 
+// BorrowedEngine is an optional Engine extension that lends C-allocated output buffers
+// directly to a callback without copying into a Go slice.
+// Callers MUST NOT retain references to the slice passed to fn after fn returns.
+type BorrowedEngine interface {
+	SynthesisWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(wav []byte) error) error
+	RenderPCMWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error
+}
+
 // ApplyAudioQueryOverrides patches AudioQuery JSON with non-nil overrides and enforces native 24 kHz mono output.
 func ApplyAudioQueryOverrides(queryJSON []byte, overrides AudioQueryOverrides) ([]byte, error) {
 	var fields map[string]json.RawMessage
@@ -132,11 +142,10 @@ func ApplyAudioQueryOverrides(queryJSON []byte, overrides AudioQueryOverrides) (
 		if val == nil {
 			return nil
 		}
-		b, err := json.Marshal(*val)
-		if err != nil {
-			return err
+		if math.IsNaN(*val) || math.IsInf(*val, 0) {
+			return fmt.Errorf("invalid %s: must be finite", key)
 		}
-		fields[key] = b
+		fields[key] = json.RawMessage(strconv.AppendFloat(make([]byte, 0, 24), *val, 'g', -1, 64))
 		return nil
 	}
 

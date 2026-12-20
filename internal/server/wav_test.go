@@ -20,6 +20,10 @@ func TestWAVRoundTripAndExtraChunk(t *testing.T) {
 	if !bytes.Equal(gotPCM, pcm) {
 		t.Fatalf("pcm = %x, want %x", gotPCM, pcm)
 	}
+	// Verify zero-copy subslice aliasing the original WAV buffer.
+	if &gotPCM[0] != &wav[44] {
+		t.Fatal("expected ExtractPCMFromWAV to return zero-copy subslice referencing wav buffer")
+	}
 
 	// Build a WAV with an extra LIST chunk before data (odd length to test padding).
 	var buf bytes.Buffer

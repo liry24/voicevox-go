@@ -1,14 +1,14 @@
 package server
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 )
 
 // ExtractPCMFromWAV parses a RIFF/WAVE payload, reads fmt and data chunks regardless of
-// optional metadata chunks, and returns the raw PCM bytes and audio format metadata.
+// optional metadata chunks, and returns a zero-copy subslice referencing wav's PCM bytes.
+// Callers must clone the returned slice if they need to retain it independently of wav.
 func ExtractPCMFromWAV(wav []byte) (pcm []byte, sampleRate uint32, channels uint16, bitsPerSample uint16, err error) {
 	if len(wav) < 12 || string(wav[0:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
 		return nil, 0, 0, 0, errors.New("invalid RIFF/WAVE header")
@@ -40,7 +40,7 @@ func ExtractPCMFromWAV(wav []byte) (pcm []byte, sampleRate uint32, channels uint
 			bitsPerSample = binary.LittleEndian.Uint16(wav[dataStart+14 : dataStart+16])
 			gotFmt = true
 		case "data":
-			pcm = bytes.Clone(wav[dataStart:dataEnd])
+			pcm = wav[dataStart:dataEnd]
 			gotData = true
 		}
 

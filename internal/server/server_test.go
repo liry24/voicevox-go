@@ -862,3 +862,123 @@ func TestV1TTSCancelsBetweenChunks(t *testing.T) {
 		}
 	}
 }
+
+type borrowedStubEngine struct {
+	*stubEngine
+	synthWithCalls  int
+	renderWithCalls int
+}
+
+func (e *borrowedStubEngine) SynthesisWith(q []byte, styleID uint32, upspeak bool, fn func(wav []byte) error) error {
+	e.mu.Lock()
+	e.synthWithCalls++
+	e.mu.Unlock()
+	wav, err := e.Synthesis(q, styleID, upspeak)
+	if err != nil {
+		return err
+	}
+	return fn(wav)
+}
+
+func (e *borrowedStubEngine) RenderPCMWith(q []byte, styleID uint32, upspeak bool, fn func(pcm []byte) error) error {
+	e.mu.Lock()
+	e.renderWithCalls++
+	e.mu.Unlock()
+	pcm, err := e.RenderPCM(q, styleID, upspeak)
+	if err != nil {
+		return err
+	}
+	return fn(pcm)
+}
+
+func TestServerBorrowedEngineAndPreSerializedSpeakers(t *testing.T) {
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &borrowedStubEngine{
+		stubEngine: &stubEngine{
+			idByPath: map[string]core.ModelID{p0: id0},
+			loaded:   make(map[core.ModelID]bool),
+		},
+	}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+
+	srv := New(Deps{
+		Catalog:       cat,
+		Pool:          p,
+		Engine:        eng,
+		Reclaimer:     &stubReclaimer{},
+		MaxChunkRunes: 20,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+
+	// 1. /speakers returns pre-serialized JSON with Content-Length.
+	spReq := httptest.NewRequest(http.MethodGet, "/speakers", nil)
+	spRec := httptest.NewRecorder()
+	srv.ServeHTTP(spRec, spReq)
+	if spRec.Code != http.StatusOK {
+		t.Fatalf("GET /speakers = %d", spRec.Code)
+	}
+	if cl := spRec.Header().Get("Content-Length"); cl == "" || cl == "0" {
+		t.Fatalf("expected non-empty Content-Length, got %q", cl)
+	}
+	if !strings.Contains(spRec.Body.String(), "ずんだもん") {
+		t.Fatalf("unexpected speakers body: %s", spRec.Body.String())
+	}
+
+	// 2. /synthesis uses BorrowedEngine.SynthesisWith.
+	synReq := httptest.NewRequest(http.MethodPost, "/synthesis?speaker=3", strings.NewReader(`{"accent_phrases":[]}`))
+	synRec := httptest.NewRecorder()
+	srv.ServeHTTP(synRec, synReq)
+	if synRec.Code != http.StatusOK || eng.synthWithCalls != 1 {
+		t.Fatalf("POST /synthesis = %d, synthWithCalls=%d", synRec.Code, eng.synthWithCalls)
+	}
+
+	// 3. /v1/tts uses BorrowedEngine.RenderPCMWith.
+	ttsReq := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(`{"text":"テストです。","style_id":3,"output_format":"length_prefixed_opus"}`))
+	ttsRec := httptest.NewRecorder()
+	srv.ServeHTTP(ttsRec, ttsReq)
+	if ttsRec.Code != http.StatusOK || eng.renderWithCalls != 1 {
+		t.Fatalf("POST /v1/tts = %d, renderWithCalls=%d, body=%s", ttsRec.Code, eng.renderWithCalls, ttsRec.Body.String())
+	}
+}
+
+func BenchmarkHandleSpeakers(b *testing.B) {
+	dir := b.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
+	}))
+	if err != nil {
+		b.Fatal(err)
+	}
+	eng := &stubEngine{idByPath: map[string]core.ModelID{p0: id0}, loaded: make(map[core.ModelID]bool)}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+	srv := New(Deps{Catalog: cat, Pool: p, Engine: eng, Reclaimer: &stubReclaimer{}})
+	req := httptest.NewRequest(http.MethodGet, "/speakers", nil)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status %d", rec.Code)
+		}
+	}
+}
