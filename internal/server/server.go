@@ -59,7 +59,7 @@ type Server struct {
 	catalog            *catalog.Catalog
 	pool               *pool.Pool
 	engine             core.Engine
-	opusFactory        opus.Factory
+	opusPool           *opus.Pool
 	reclaimer          mem.Reclaimer
 	apiKey             string
 	maxChunkRunes      int
@@ -123,7 +123,7 @@ func New(deps Deps) *Server {
 		catalog:            deps.Catalog,
 		pool:               deps.Pool,
 		engine:             deps.Engine,
-		opusFactory:        opusFactory,
+		opusPool:           opus.NewPool(opusFactory, opus.DefaultPoolPerBitrate),
 		reclaimer:          reclaimer,
 		apiKey:             deps.APIKey,
 		maxChunkRunes:      maxChunkRunes,
@@ -171,6 +171,14 @@ func NewHandler(deps Deps) http.Handler {
 // ServeHTTP dispatches incoming HTTP requests through draining and auth middleware.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
+}
+
+// Close releases pooled Opus encoders held by the server.
+func (s *Server) Close() error {
+	if s.opusPool != nil {
+		return s.opusPool.Close()
+	}
+	return nil
 }
 
 // BeginDrain atomically transitions the server to Draining mode so new requests
@@ -238,6 +246,9 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 
 		defer func() {
 			if rec := recover(); rec != nil {
+				if rec == http.ErrAbortHandler {
+					panic(rec)
+				}
 				s.logger.Error("http handler panic recovered", "panic", rec, "method", r.Method, "path", r.URL.Path)
 				if !rw.wroteHeader {
 					writeJSONError(rw, http.StatusInternalServerError, "internal server error")
@@ -309,6 +320,16 @@ func (w *statusResponseWriter) Write(p []byte) (int, error) {
 		w.wroteHeader = true
 	}
 	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 type healthResponse struct {
@@ -579,6 +600,7 @@ type ttsRequest struct {
 	PostPhonemeLength *float64 `json:"post_phoneme_length"`
 	OutputFormat      string   `json:"output_format"`
 	OpusBitrate       int      `json:"opus_bitrate"`
+	Stream            bool     `json:"stream"`
 }
 
 func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
@@ -635,21 +657,17 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
-	defer lease.Release()
 
 	useRenderPCM := format == "length_prefixed_opus" && s.catalog.StyleType(styleID) == "streaming_talk"
-
-	var combinedPCM []byte
 	zero := 0.0
 
-	for i, chunk := range chunks {
-		if err := r.Context().Err(); err != nil {
-			return
+	synthChunkWith := func(ctx context.Context, i int, chunk string, fn func(pcm []byte) error) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		queryJSON, err := s.engine.CreateAudioQuery(chunk, styleID)
 		if err != nil {
-			writePoolOrEngineError(w, r.Context(), err)
-			return
+			return err
 		}
 
 		chunkPre := &zero
@@ -670,44 +688,53 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 			PostPhonemeLength: chunkPost,
 		})
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("patch audio_query: %v", err))
-			return
+			return fmt.Errorf("patch audio_query: %w", err)
 		}
 
-		if err := r.Context().Err(); err != nil {
-			return
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
-		var errPCM error
-		appendChunk := func(pcm []byte) error {
+		validateAndCall := func(pcm []byte) error {
 			if len(pcm)%2 != 0 {
 				return wavDecodeError{msg: fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm))}
 			}
-			combinedPCM = append(combinedPCM, pcm...)
-			return nil
+			return fn(pcm)
 		}
 		if useRenderPCM {
-			errPCM = s.renderPCMWith(patched, styleID, appendChunk)
-			if errors.Is(errPCM, core.ErrStyleNotFound) {
+			err = s.renderPCMWith(patched, styleID, validateAndCall)
+			if errors.Is(err, core.ErrStyleNotFound) {
 				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
-				errPCM = s.synthesizePCMWith(patched, styleID, appendChunk)
+				err = s.synthesizePCMWith(patched, styleID, validateAndCall)
 			}
-		} else {
-			errPCM = s.synthesizePCMWith(patched, styleID, appendChunk)
+			return err
 		}
-		if errPCM != nil {
-			writeSynthesisError(w, r.Context(), errPCM)
-			return
-		}
+		return s.synthesizePCMWith(patched, styleID, validateAndCall)
 	}
 
-	// Release the VVM slot lease before encoding audio bytes.
-	lease.Release()
-	if err := r.Context().Err(); err != nil {
+	if req.Stream && format == "length_prefixed_opus" {
+		s.handleV1TTSStream(w, r, lease, chunks, bitrate, synthChunkWith)
 		return
 	}
 
+	defer lease.Release()
+
 	if format == "wav" {
+		var combinedPCM []byte
+		for i, chunk := range chunks {
+			errPCM := synthChunkWith(r.Context(), i, chunk, func(pcm []byte) error {
+				combinedPCM = append(combinedPCM, pcm...)
+				return nil
+			})
+			if errPCM != nil {
+				writeSynthesisError(w, r.Context(), errPCM)
+				return
+			}
+		}
+		lease.Release()
+		if err := r.Context().Err(); err != nil {
+			return
+		}
 		wavOut := EncodeWAV24kMono(combinedPCM)
 		w.Header().Set("Content-Type", "audio/wav")
 		w.Header().Set("Content-Length", strconv.Itoa(len(wavOut)))
@@ -716,23 +743,186 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	enc, err := s.opusFactory(bitrate)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create opus encoder: %v", err))
+	var (
+		enc        opus.Encoder
+		se         *opus.StreamEncoder
+		opusStream []byte
+	)
+	defer func() {
+		if enc != nil {
+			s.opusPool.Release(bitrate, enc)
+		}
+	}()
+
+	for i, chunk := range chunks {
+		errPCM := synthChunkWith(r.Context(), i, chunk, func(pcm []byte) error {
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
+			if enc == nil {
+				var acqErr error
+				enc, acqErr = s.opusPool.Acquire(bitrate)
+				if acqErr != nil {
+					return fmt.Errorf("create opus encoder: %w", acqErr)
+				}
+				se = opus.NewStreamEncoder(enc)
+			}
+			var encErr error
+			opusStream, encErr = se.WritePCM(pcm, opusStream)
+			return encErr
+		})
+		if errPCM != nil {
+			writeSynthesisError(w, r.Context(), errPCM)
+			return
+		}
+	}
+
+	// Release the VVM slot lease before flushing the final Opus frame and writing the response.
+	lease.Release()
+	if err := r.Context().Err(); err != nil {
 		return
 	}
-	defer enc.Close()
 
-	opusStream, err := enc.EncodePCMToLengthPrefixed(combinedPCM)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("encode opus stream: %v", err))
-		return
+	if se != nil {
+		opusStream, err = se.Flush(opusStream)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("encode opus stream: %v", err))
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
 	w.Header().Set("Content-Length", strconv.Itoa(len(opusStream)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(opusStream)
+}
+
+type ttsChunkResult struct {
+	pcm []byte
+	err error
+}
+
+func (s *Server) handleV1TTSStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	lease *pool.Lease,
+	chunks []string,
+	bitrate int,
+	synthChunkWith func(ctx context.Context, i int, chunk string, fn func(pcm []byte) error) error,
+) {
+	pipeCtx, pipeCancel := context.WithCancel(r.Context())
+	ch := make(chan ttsChunkResult, 1)
+	done := make(chan struct{})
+
+	// Depth-1 prefetch producer overlaps synthesis of chunk i+1 with Opus encode/write of chunk i.
+	go func() {
+		defer close(done)
+		defer close(ch)
+		defer lease.Release()
+		for i, chunk := range chunks {
+			var owned []byte
+			err := synthChunkWith(pipeCtx, i, chunk, func(pcm []byte) error {
+				if len(pcm) > 0 {
+					owned = make([]byte, len(pcm))
+					copy(owned, pcm)
+				}
+				return nil
+			})
+			select {
+			case ch <- ttsChunkResult{pcm: owned, err: err}:
+			case <-pipeCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		pipeCancel()
+		<-done
+	}()
+
+	first, ok := <-ch
+	if !ok {
+		return
+	}
+	if first.err != nil {
+		writeSynthesisError(w, r.Context(), first.err)
+		return
+	}
+
+	enc, err := s.opusPool.Acquire(bitrate)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create opus encoder: %v", err))
+		return
+	}
+	defer s.opusPool.Release(bitrate, enc)
+
+	se := opus.NewStreamEncoder(enc)
+	outBuf, err := se.WritePCM(first.pcm, make([]byte, 0, max(256, len(first.pcm)/8)))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("encode opus stream: %v", err))
+		return
+	}
+
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "application/x-opus-le32")
+	w.WriteHeader(http.StatusOK)
+	if len(outBuf) > 0 {
+		if _, err := w.Write(outBuf); err != nil {
+			return
+		}
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	for res := range ch {
+		if res.err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			s.logger.Warn("streaming /v1/tts aborted after chunk error", "error", res.err)
+			pipeCancel()
+			<-done
+			panic(http.ErrAbortHandler)
+		}
+		outBuf, err = se.WritePCM(res.pcm, outBuf[:0])
+		if err != nil {
+			s.logger.Warn("streaming /v1/tts aborted after opus encode error", "error", err)
+			pipeCancel()
+			<-done
+			panic(http.ErrAbortHandler)
+		}
+		if len(outBuf) > 0 {
+			if _, err := w.Write(outBuf); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+
+	if err := r.Context().Err(); err != nil {
+		return
+	}
+	outBuf, err = se.Flush(outBuf[:0])
+	if err != nil {
+		s.logger.Warn("streaming /v1/tts aborted after opus flush error", "error", err)
+		pipeCancel()
+		<-done
+		panic(http.ErrAbortHandler)
+	}
+	if len(outBuf) > 0 {
+		if _, err := w.Write(outBuf); err != nil {
+			return
+		}
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
 }
 
 type prewarmRequest struct {

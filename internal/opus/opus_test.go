@@ -1,6 +1,7 @@
 package opus
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -91,4 +92,142 @@ func TestEncodeLengthPrefixed(t *testing.T) {
 			t.Fatalf("unexpected payload bytes: %x", out)
 		}
 	})
+}
+
+type fakeFrameEncoder struct {
+	frameCalls int
+	resetCalls int
+	closeCalls int
+	resetErr   error
+}
+
+func (e *fakeFrameEncoder) EncodePCMToLengthPrefixed(pcm []byte) ([]byte, error) {
+	return EncodeLengthPrefixed(pcm, func(samples []int16) ([]byte, error) {
+		return []byte{byte(samples[0] & 0xff), byte(samples[FrameSamples-1] & 0xff)}, nil
+	})
+}
+
+func (e *fakeFrameEncoder) EncodeFrameAppend(dst []byte, samples []int16) ([]byte, error) {
+	e.frameCalls++
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], 2)
+	dst = append(dst, lenBuf[:]...)
+	return append(dst, byte(samples[0]&0xff), byte(samples[FrameSamples-1]&0xff)), nil
+}
+
+func (e *fakeFrameEncoder) Reset() error {
+	e.resetCalls++
+	return e.resetErr
+}
+
+func (e *fakeFrameEncoder) Close() error {
+	e.closeCalls++
+	return nil
+}
+
+func TestStreamEncoderMatchesSingleShotAcrossUnalignedChunks(t *testing.T) {
+	const totalSamples = 1234
+	pcm := make([]byte, totalSamples*2)
+	for i := 0; i < totalSamples; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(i+1))
+	}
+
+	singleEnc := &fakeFrameEncoder{}
+	want, err := singleEnc.EncodePCMToLengthPrefixed(pcm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Split at arbitrary unaligned even-byte boundaries including sub-frame chunks.
+	splits := []int{0, 100, 300, 960, 1200, 2000, len(pcm)}
+	streamEnc := &fakeFrameEncoder{}
+	se := NewStreamEncoder(streamEnc)
+	var got []byte
+	for i := 0; i < len(splits)-1; i++ {
+		got, err = se.WritePCM(pcm[splits[i]:splits[i+1]], got)
+		if err != nil {
+			t.Fatalf("WritePCM(%d:%d): %v", splits[i], splits[i+1], err)
+		}
+	}
+	got, err = se.Flush(got)
+	if err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("stream output mismatch:\ngot:  %x\nwant: %x", got, want)
+	}
+}
+
+func TestPoolReuseCapacityAndClose(t *testing.T) {
+	var created []*fakeFrameEncoder
+	p := NewPool(func(bitrate int) (Encoder, error) {
+		e := &fakeFrameEncoder{}
+		created = append(created, e)
+		return e, nil
+	}, 2)
+
+	e1, err := p.Acquire(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := p.Acquire(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e3, err := p.Acquire(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(created) != 3 {
+		t.Fatalf("created = %d, want 3", len(created))
+	}
+
+	p.Release(0, e1)
+	p.Release(0, e2)
+	// Pool cap is 2, so e3 must be closed immediately.
+	p.Release(0, e3)
+	if created[2].closeCalls != 1 {
+		t.Fatalf("expected overflow encoder closed immediately, got %d", created[2].closeCalls)
+	}
+
+	reused, err := p.Acquire(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused != e1 && reused != e2 {
+		t.Fatal("expected pooled encoder reuse")
+	}
+	if reused.(*fakeFrameEncoder).resetCalls != 1 {
+		t.Fatalf("expected Reset() called on acquire, got %d", reused.(*fakeFrameEncoder).resetCalls)
+	}
+
+	// Failing Reset destroys the bad encoder and allocates a fresh one.
+	// Drain any other idle encoder first so reused is guaranteed to be popped next.
+	reused.(*fakeFrameEncoder).resetErr = errors.New("bad state")
+	p.Release(0, reused)
+	var popped []Encoder
+	for {
+		next, err := p.Acquire(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		popped = append(popped, next)
+		if reused.(*fakeFrameEncoder).closeCalls == 1 {
+			break
+		}
+		if len(popped) > 4 {
+			t.Fatalf("expected encoder with failing Reset to be closed, got %d", reused.(*fakeFrameEncoder).closeCalls)
+		}
+	}
+	for _, enc := range popped {
+		p.Release(0, enc)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for i, c := range created {
+		if c.closeCalls != 1 {
+			t.Fatalf("expected created[%d] closed once on Close, got %d", i, c.closeCalls)
+		}
+	}
 }

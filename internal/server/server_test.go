@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -133,7 +134,9 @@ func (r *stubReclaimer) CurrentRSSMB() (float64, error) { return 42.5, nil }
 func (r *stubReclaimer) Allocator() string              { return "jemalloc" }
 
 type stubOpusEncoder struct {
-	bitrate int
+	bitrate    int
+	resetCalls atomic.Int32
+	closeCalls atomic.Int32
 }
 
 func (e *stubOpusEncoder) EncodePCMToLengthPrefixed(pcm []byte) ([]byte, error) {
@@ -142,7 +145,22 @@ func (e *stubOpusEncoder) EncodePCMToLengthPrefixed(pcm []byte) ([]byte, error) 
 	})
 }
 
-func (e *stubOpusEncoder) Close() error { return nil }
+func (e *stubOpusEncoder) EncodeFrameAppend(dst []byte, samples []int16) ([]byte, error) {
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], 3)
+	dst = append(dst, lenBuf[:]...)
+	return append(dst, 0x01, 0x02, byte(e.bitrate/1000)), nil
+}
+
+func (e *stubOpusEncoder) Reset() error {
+	e.resetCalls.Add(1)
+	return nil
+}
+
+func (e *stubOpusEncoder) Close() error {
+	e.closeCalls.Add(1)
+	return nil
+}
 
 func setupTestServer(t *testing.T, apiKey string) (*httptest.Server, *stubEngine, *pool.Pool) {
 	t.Helper()
@@ -981,6 +999,239 @@ func BenchmarkHandleSpeakers(b *testing.B) {
 		srv.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
 			b.Fatalf("status %d", rec.Code)
+		}
+	}
+}
+
+func TestV1TTSStreamingParityEarlyFlushAndPrefetch(t *testing.T) {
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &stubEngine{
+		idByPath: map[string]core.ModelID{p0: id0},
+		loaded:   make(map[core.ModelID]bool),
+	}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+
+	var createdEncoders atomic.Int32
+	srv := New(Deps{
+		Catalog:       cat,
+		Pool:          p,
+		Engine:        eng,
+		Reclaimer:     &stubReclaimer{},
+		MaxChunkRunes: 10,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			createdEncoders.Add(1)
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// 1. Streamed and non-streamed multi-chunk output must be byte-identical, and pool reuses encoder.
+	nonStreamBody := `{"text":"これはテスト文です。二番目の文です。三番目の文です。","style_id":3,"output_format":"length_prefixed_opus","stream":false}`
+	resp1, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(nonStreamBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBytes, _ := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || resp1.Header.Get("Content-Type") != "application/x-length-prefixed-opus" {
+		t.Fatalf("non-stream status=%d ct=%q", resp1.StatusCode, resp1.Header.Get("Content-Type"))
+	}
+
+	streamBody := `{"text":"これはテスト文です。二番目の文です。三番目の文です。","style_id":3,"output_format":"length_prefixed_opus","stream":true}`
+	resp2, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(streamBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBytes, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || resp2.Header.Get("Content-Type") != "application/x-opus-le32" {
+		t.Fatalf("stream status=%d ct=%q", resp2.StatusCode, resp2.Header.Get("Content-Type"))
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("stream vs non-stream byte mismatch: got=%d bytes, want=%d bytes", len(gotBytes), len(wantBytes))
+	}
+	if createdEncoders.Load() != 1 {
+		t.Fatalf("expected OpusEncoder pool reuse (created=1), got %d", createdEncoders.Load())
+	}
+
+	// 2. Early flush & depth-1 prefetch: block chunk 1 until client receives chunk 0 bytes.
+	chunk1Started := make(chan struct{})
+	var chunk1Once sync.Once
+	releaseChunk1 := make(chan struct{})
+	eng.mu.Lock()
+	eng.seenQueries = nil
+	eng.onCreateAudioQuery = func(idx int) {
+		if idx == 1 {
+			chunk1Once.Do(func() { close(chunk1Started) })
+			<-releaseChunk1
+		}
+	}
+	eng.mu.Unlock()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/tts", strings.NewReader(streamBody))
+	req.Header.Set("Content-Type", "application/json")
+	respEarly, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respEarly.Body.Close()
+	if respEarly.StatusCode != http.StatusOK {
+		t.Fatalf("early stream status = %d", respEarly.StatusCode)
+	}
+	// Verify chunk 1 prefetch started AND chunk 0 frames arrived before chunk 1 was released!
+	select {
+	case <-chunk1Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected chunk 1 prefetch to start while chunk 0 is served")
+	}
+	var firstFrameHdr [4]byte
+	if _, err := io.ReadFull(respEarly.Body, firstFrameHdr[:]); err != nil {
+		t.Fatalf("expected chunk 0 frame flushed before chunk 1 completed: %v", err)
+	}
+	close(releaseChunk1)
+	if _, err := io.ReadAll(respEarly.Body); err != nil {
+		t.Fatalf("reading remainder of early stream: %v", err)
+	}
+}
+
+func TestV1TTSStreamingErrorsAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &stubEngine{
+		idByPath: map[string]core.ModelID{p0: id0},
+		loaded:   make(map[core.ModelID]bool),
+	}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+
+	srv := New(Deps{
+		Catalog:       cat,
+		Pool:          p,
+		Engine:        eng,
+		Reclaimer:     &stubReclaimer{},
+		MaxChunkRunes: 10,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	body := `{"text":"これはテスト文です。二番目の文です。","style_id":3,"output_format":"length_prefixed_opus","stream":true}`
+
+	// 1. Chunk 0 error returns normal HTTP 500 JSON before headers are committed.
+	eng.mu.Lock()
+	eng.seenQueries = nil
+	eng.renderPCMErr = errors.New("boom chunk 0")
+	eng.mu.Unlock()
+	resp0, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp0.Body.Close()
+	if resp0.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 on chunk 0 error, got %d", resp0.StatusCode)
+	}
+
+	// 2. Chunk 1 error aborts chunked transfer cleanly so client observes read error.
+	eng.mu.Lock()
+	eng.seenQueries = nil
+	eng.renderPCMErr = nil
+	eng.onCreateAudioQuery = func(idx int) {
+		if idx == 1 {
+			eng.mu.Lock()
+			eng.renderPCMErr = errors.New("boom chunk 1")
+			eng.mu.Unlock()
+		}
+	}
+	eng.mu.Unlock()
+
+	resp1, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, readErr := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if readErr == nil {
+		t.Fatal("expected stream read error when chunk 1 fails mid-stream")
+	}
+	waitSlotsIdle := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitSlotsIdle) {
+		busy := false
+		for _, s := range p.Status().Slots {
+			if s.InFlight != 0 {
+				busy = true
+			}
+		}
+		if !busy {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, s := range p.Status().Slots {
+		if s.InFlight != 0 {
+			t.Fatalf("expected slot lease released after mid-stream error, got in_flight=%d", s.InFlight)
+		}
+	}
+
+	// 3. Mid-stream client cancel stops cleanly and releases slot lease.
+	chunk1Blocked := make(chan struct{})
+	var blockOnce sync.Once
+	eng.mu.Lock()
+	eng.seenQueries = nil
+	eng.renderPCMErr = nil
+	eng.onCreateAudioQuery = func(idx int) {
+		if idx == 1 {
+			blockOnce.Do(func() { close(chunk1Blocked) })
+		}
+	}
+	eng.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/v1/tts", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-chunk1Blocked
+	cancel()
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+
+	time.Sleep(50 * time.Millisecond)
+	for _, s := range p.Status().Slots {
+		if s.InFlight != 0 {
+			t.Fatalf("expected slot lease released after client cancel, got in_flight=%d", s.InFlight)
 		}
 	}
 }

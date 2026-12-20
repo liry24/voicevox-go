@@ -47,6 +47,112 @@ type Encoder interface {
 	Close() error
 }
 
+// FrameEncoder is an optional Encoder extension supporting stateful frame-by-frame streaming
+// and state reset for pooled reuse without reallocating C encoder state.
+type FrameEncoder interface {
+	Encoder
+	EncodeFrameAppend(dst []byte, samples []int16) ([]byte, error)
+	Reset() error
+}
+
+// StreamEncoder feeds arbitrary-sized 24 kHz 16-bit LE mono PCM chunks into a FrameEncoder,
+// carrying over trailing sub-frame samples until Flush zero-pads the final 20 ms frame.
+type StreamEncoder struct {
+	enc      Encoder
+	frameEnc FrameEncoder
+	carry    [FrameBytes]byte
+	carryLen int
+	samples  [FrameSamples]int16
+	fallback []byte
+}
+
+// NewStreamEncoder creates a StreamEncoder wrapping enc.
+func NewStreamEncoder(enc Encoder) *StreamEncoder {
+	se := &StreamEncoder{enc: enc}
+	if fe, ok := enc.(FrameEncoder); ok {
+		se.frameEnc = fe
+	}
+	return se
+}
+
+// WritePCM encodes all complete 20 ms frames formed by any carried samples plus pcm,
+// appending length-prefixed Opus packets to dst and retaining trailing sub-frame bytes.
+func (se *StreamEncoder) WritePCM(pcm []byte, dst []byte) ([]byte, error) {
+	if len(pcm)%2 != 0 {
+		return dst, fmt.Errorf("%w: got %d bytes", ErrInvalidPCM, len(pcm))
+	}
+	if len(pcm) == 0 {
+		return dst, nil
+	}
+	if se.frameEnc == nil {
+		se.fallback = append(se.fallback, pcm...)
+		return dst, nil
+	}
+
+	var err error
+	if se.carryLen > 0 {
+		need := FrameBytes - se.carryLen
+		if len(pcm) < need {
+			copy(se.carry[se.carryLen:], pcm)
+			se.carryLen += len(pcm)
+			return dst, nil
+		}
+		copy(se.carry[se.carryLen:], pcm[:need])
+		se.carryLen = 0
+		dst, err = se.encodeFrameBytes(dst, se.carry[:])
+		if err != nil {
+			return dst, err
+		}
+		pcm = pcm[need:]
+	}
+
+	for len(pcm) >= FrameBytes {
+		dst, err = se.encodeFrameBytes(dst, pcm[:FrameBytes])
+		if err != nil {
+			return dst, err
+		}
+		pcm = pcm[FrameBytes:]
+	}
+
+	if len(pcm) > 0 {
+		copy(se.carry[:], pcm)
+		se.carryLen = len(pcm)
+	}
+	return dst, nil
+}
+
+// Flush zero-pads any remaining carried samples into a final 20 ms Opus frame and appends it to dst.
+func (se *StreamEncoder) Flush(dst []byte) ([]byte, error) {
+	if se.frameEnc == nil {
+		if len(se.fallback) == 0 {
+			return dst, nil
+		}
+		encoded, err := se.enc.EncodePCMToLengthPrefixed(se.fallback)
+		se.fallback = nil
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, encoded...), nil
+	}
+	if se.carryLen == 0 {
+		return dst, nil
+	}
+	samplesInChunk := se.carryLen / 2
+	for i := 0; i < samplesInChunk; i++ {
+		se.samples[i] = int16(binary.LittleEndian.Uint16(se.carry[i*2 : i*2+2]))
+	}
+	clear(se.samples[samplesInChunk:])
+	se.carryLen = 0
+	return se.frameEnc.EncodeFrameAppend(dst, se.samples[:])
+}
+
+func (se *StreamEncoder) encodeFrameBytes(dst []byte, frame []byte) ([]byte, error) {
+	for i := 0; i < FrameSamples; i++ {
+		se.samples[i] = int16(binary.LittleEndian.Uint16(frame[i*2 : i*2+2]))
+	}
+	return se.frameEnc.EncodeFrameAppend(dst, se.samples[:])
+}
+
 // Factory constructs an Encoder for a given target bitrate.
 type Factory func(bitrate int) (Encoder, error)
 

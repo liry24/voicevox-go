@@ -125,6 +125,13 @@ jobs:
             -o /tmp/out.lpopus
           test -s /tmp/out.lpopus
 
+          curl -fsS -D /tmp/stream.hdr -X POST http://127.0.0.1:50021/v1/tts \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"ストリーミングテストです。二番目の文も合成します。","style_id":3,"output_format":"length_prefixed_opus","stream":true}' \
+            -o /tmp/out.stream.lpopus
+          grep -qi '^content-type: application/x-opus-le32' /tmp/stream.hdr
+          test -s /tmp/out.stream.lpopus
+
           curl -fsS -X POST http://127.0.0.1:50021/v1/tts \
             -H 'Content-Type: application/json' \
             -d '{"text":"テスト音声です。","style_id":3,"output_format":"wav"}' \
