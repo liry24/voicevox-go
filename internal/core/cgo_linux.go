@@ -8,6 +8,7 @@ package core
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #include <voicevox_core.h>
 
 // GCC 14 strict pointer-type adapters for VoicevoxVoiceModelId (const uint8_t (*)[16]).
@@ -42,7 +43,9 @@ static bool vv_is_empty_bytes(const uint8_t *ptr) {
 import "C"
 
 import (
+	"bytes"
 	"fmt"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -63,7 +66,10 @@ type Synthesizer struct {
 	closed  bool
 }
 
-var _ Engine = (*Synthesizer)(nil)
+var (
+	_ Engine         = (*Synthesizer)(nil)
+	_ BorrowedEngine = (*Synthesizer)(nil)
+)
 
 // NewSynthesizer loads ONNX Runtime (process singleton), opens the Open JTalk dictionary,
 // and initializes a CPU-mode VoicevoxSynthesizer with an explicit thread count.
@@ -229,19 +235,40 @@ func (s *Synthesizer) CreateAudioQuery(text string, styleID uint32) ([]byte, err
 	}
 	defer C.voicevox_string_free(outJSON)
 
-	return []byte(C.GoString(outJSON)), nil
+	n := C.strlen(outJSON)
+	if n == 0 {
+		return []byte{}, nil
+	}
+	return C.GoBytes(unsafe.Pointer(outJSON), C.int(n)), nil
 }
 
 // Synthesis synthesizes WAV bytes from an AudioQuery JSON payload.
 func (s *Synthesizer) Synthesis(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool) ([]byte, error) {
-	cQuery := C.CString(string(audioQueryJSON))
-	defer C.free(unsafe.Pointer(cQuery))
+	var out []byte
+	err := s.SynthesisWith(audioQueryJSON, styleID, enableInterrogativeUpspeak, func(wav []byte) error {
+		if len(wav) == 0 {
+			out = []byte{}
+			return nil
+		}
+		out = bytes.Clone(wav)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SynthesisWith synthesizes WAV bytes from an AudioQuery JSON payload and lends the native buffer
+// directly to fn without copying. Callers MUST NOT retain references to wav after fn returns.
+func (s *Synthesizer) SynthesisWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(wav []byte) error) error {
+	qBuf := nulTerminatedBytes(audioQueryJSON)
+	cQuery := (*C.char)(unsafe.Pointer(&qBuf[0]))
 
 	s.synthMu.RLock()
-	defer s.synthMu.RUnlock()
-
 	if s.closed {
-		return nil, ErrClosed
+		s.synthMu.RUnlock()
+		return ErrClosed
 	}
 
 	opts := C.voicevox_make_default_synthesis_options()
@@ -249,10 +276,14 @@ func (s *Synthesizer) Synthesis(audioQueryJSON []byte, styleID uint32, enableInt
 
 	var outLen C.uintptr_t
 	var outWav *C.uint8_t
-	if rc := C.voicevox_synthesizer_synthesis(s.synth, cQuery, C.VoicevoxStyleId(styleID), opts, &outLen, &outWav); rc != C.VOICEVOX_RESULT_OK {
-		return nil, resultError(rc)
+	rc := C.voicevox_synthesizer_synthesis(s.synth, cQuery, C.VoicevoxStyleId(styleID), opts, &outLen, &outWav)
+	runtime.KeepAlive(qBuf)
+	s.synthMu.RUnlock()
+
+	if rc != C.VOICEVOX_RESULT_OK {
+		return resultError(rc)
 	}
-	return copyAndFreeVoicevoxBytes(outWav, outLen), nil
+	return borrowAndFreeVoicevoxBytes(outWav, outLen, fn)
 }
 
 // TTS synthesizes WAV bytes directly from text and styleID.
@@ -280,32 +311,55 @@ func (s *Synthesizer) TTS(text string, styleID uint32, enableInterrogativeUpspea
 
 // RenderPCM computes intermediate audio features and renders raw 24 kHz 16-bit LE mono PCM.
 func (s *Synthesizer) RenderPCM(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool) ([]byte, error) {
-	cQuery := C.CString(string(audioQueryJSON))
-	defer C.free(unsafe.Pointer(cQuery))
+	var out []byte
+	err := s.RenderPCMWith(audioQueryJSON, styleID, enableInterrogativeUpspeak, func(pcm []byte) error {
+		if len(pcm) == 0 {
+			out = []byte{}
+			return nil
+		}
+		out = bytes.Clone(pcm)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RenderPCMWith computes intermediate audio features and lends raw 24 kHz 16-bit LE mono PCM
+// directly to fn without copying. Callers MUST NOT retain references to pcm after fn returns.
+func (s *Synthesizer) RenderPCMWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error {
+	qBuf := nulTerminatedBytes(audioQueryJSON)
+	cQuery := (*C.char)(unsafe.Pointer(&qBuf[0]))
 
 	s.synthMu.RLock()
-	defer s.synthMu.RUnlock()
-
 	if s.closed {
-		return nil, ErrClosed
+		s.synthMu.RUnlock()
+		return ErrClosed
 	}
 
 	opts := C.voicevox_make_default_synthesis_options()
 	opts.enable_interrogative_upspeak = C.bool(enableInterrogativeUpspeak)
 
 	var feat *C.struct_VoicevoxAudioFeature
-	if rc := C.voicevox_synthesizer_create_audio_feature(s.synth, cQuery, C.VoicevoxStyleId(styleID), opts, &feat); rc != C.VOICEVOX_RESULT_OK {
-		return nil, resultError(rc)
+	rc := C.voicevox_synthesizer_create_audio_feature(s.synth, cQuery, C.VoicevoxStyleId(styleID), opts, &feat)
+	runtime.KeepAlive(qBuf)
+	if rc != C.VOICEVOX_RESULT_OK {
+		s.synthMu.RUnlock()
+		return resultError(rc)
 	}
-	defer C.voicevox_audio_feature_delete(feat)
 
 	slice := C.voicevox_audio_feature_slice_new(feat, C.bool(true), C.bool(false))
 	var outLen C.uintptr_t
 	var outPCM *C.uint8_t
-	if rc := C.voicevox_synthesizer_render(s.synth, slice, &outLen, &outPCM); rc != C.VOICEVOX_RESULT_OK {
-		return nil, resultError(rc)
+	rc = C.voicevox_synthesizer_render(s.synth, slice, &outLen, &outPCM)
+	C.voicevox_audio_feature_delete(feat)
+	s.synthMu.RUnlock()
+
+	if rc != C.VOICEVOX_RESULT_OK {
+		return resultError(rc)
 	}
-	return copyAndFreeVoicevoxBytes(outPCM, outLen), nil
+	return borrowAndFreeVoicevoxBytes(outPCM, outLen, fn)
 }
 
 // Close releases the synthesizer and OpenJtalkRc resources. The ONNX Runtime singleton is never freed.
@@ -327,6 +381,24 @@ func (s *Synthesizer) Close() error {
 		s.ojt = nil
 	}
 	return nil
+}
+
+func nulTerminatedBytes(b []byte) []byte {
+	buf := make([]byte, len(b)+1)
+	copy(buf, b)
+	buf[len(b)] = 0
+	return buf
+}
+
+func borrowAndFreeVoicevoxBytes(ptr *C.uint8_t, length C.uintptr_t, fn func([]byte) error) error {
+	if C.vv_is_empty_bytes(ptr) {
+		return fn(nil)
+	}
+	defer C.voicevox_bytes_free(ptr)
+	if length == 0 {
+		return fn(nil)
+	}
+	return fn(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(length)))
 }
 
 func copyAndFreeVoicevoxBytes(ptr *C.uint8_t, length C.uintptr_t) []byte {

@@ -70,6 +70,7 @@ type Server struct {
 	now                func() time.Time
 	logger             *slog.Logger
 	handler            http.Handler
+	speakersJSON       []byte
 
 	stateMu      sync.Mutex
 	draining     bool
@@ -109,6 +110,15 @@ func New(deps Deps) *Server {
 		clock = time.Now
 	}
 
+	speakersJSON := []byte("[]")
+	if deps.Catalog != nil {
+		if encoded, err := json.Marshal(deps.Catalog.Speakers()); err == nil {
+			speakersJSON = encoded
+		} else {
+			logger.Warn("failed to pre-serialize speakers JSON", "error", err)
+		}
+	}
+
 	s := &Server{
 		catalog:            deps.Catalog,
 		pool:               deps.Pool,
@@ -123,6 +133,7 @@ func New(deps Deps) *Server {
 		onShutdown:         deps.OnShutdown,
 		now:                clock,
 		logger:             logger,
+		speakersJSON:       speakersJSON,
 		lastActive:         clock(),
 	}
 
@@ -371,7 +382,10 @@ func (s *Server) handleEngineManifest(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSpeakers(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.catalog.Speakers())
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(s.speakersJSON)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(s.speakersJSON)
 }
 
 type styleInfoResponse struct {
@@ -481,6 +495,20 @@ func (s *Server) handleSynthesis(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer lease.Release()
+
+	if be, ok := s.engine.(core.BorrowedEngine); ok {
+		err := be.SynthesisWith(normalized, styleID, upspeak, func(wav []byte) error {
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Length", strconv.Itoa(len(wav)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wav)
+			return nil
+		})
+		if err != nil {
+			writePoolOrEngineError(w, r.Context(), err)
+		}
+		return
+	}
 
 	wav, err := s.engine.Synthesis(normalized, styleID, upspeak)
 	if err != nil {
@@ -650,32 +678,27 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var pcm []byte
+		var errPCM error
+		appendChunk := func(pcm []byte) error {
+			if len(pcm)%2 != 0 {
+				return wavDecodeError{msg: fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm))}
+			}
+			combinedPCM = append(combinedPCM, pcm...)
+			return nil
+		}
 		if useRenderPCM {
-			pcm, err = s.engine.RenderPCM(patched, styleID, true)
-			if errors.Is(err, core.ErrStyleNotFound) {
+			errPCM = s.renderPCMWith(patched, styleID, appendChunk)
+			if errors.Is(errPCM, core.ErrStyleNotFound) {
 				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
-				pcm, err = s.synthesizePCM(patched, styleID)
-				if err != nil {
-					writeSynthesisError(w, r.Context(), err)
-					return
-				}
-			} else if err != nil {
-				writePoolOrEngineError(w, r.Context(), err)
-				return
+				errPCM = s.synthesizePCMWith(patched, styleID, appendChunk)
 			}
 		} else {
-			pcm, err = s.synthesizePCM(patched, styleID)
-			if err != nil {
-				writeSynthesisError(w, r.Context(), err)
-				return
-			}
+			errPCM = s.synthesizePCMWith(patched, styleID, appendChunk)
 		}
-		if len(pcm)%2 != 0 {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm)))
+		if errPCM != nil {
+			writeSynthesisError(w, r.Context(), errPCM)
 			return
 		}
-		combinedPCM = append(combinedPCM, pcm...)
 	}
 
 	// Release the VVM slot lease before encoding audio bytes.
@@ -728,19 +751,36 @@ type wavDecodeError struct {
 
 func (e wavDecodeError) Error() string { return e.msg }
 
-func (s *Server) synthesizePCM(patched []byte, styleID uint32) ([]byte, error) {
+func (s *Server) renderPCMWith(patched []byte, styleID uint32, fn func(pcm []byte) error) error {
+	if be, ok := s.engine.(core.BorrowedEngine); ok {
+		return be.RenderPCMWith(patched, styleID, true, fn)
+	}
+	pcm, err := s.engine.RenderPCM(patched, styleID, true)
+	if err != nil {
+		return err
+	}
+	return fn(pcm)
+}
+
+func (s *Server) synthesizePCMWith(patched []byte, styleID uint32, fn func(pcm []byte) error) error {
+	decodeAndCall := func(wavBytes []byte) error {
+		pcm, sr, ch, bps, err := ExtractPCMFromWAV(wavBytes)
+		if err != nil {
+			return wavDecodeError{msg: fmt.Sprintf("decode synthesized wav: %v", err)}
+		}
+		if sr != core.NativeSamplingRate || ch != 1 || bps != 16 {
+			return wavDecodeError{msg: fmt.Sprintf("unexpected native synthesis format: %dHz %dch %dbit", sr, ch, bps)}
+		}
+		return fn(pcm)
+	}
+	if be, ok := s.engine.(core.BorrowedEngine); ok {
+		return be.SynthesisWith(patched, styleID, true, decodeAndCall)
+	}
 	wavBytes, err := s.engine.Synthesis(patched, styleID, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	pcm, sr, ch, bps, err := ExtractPCMFromWAV(wavBytes)
-	if err != nil {
-		return nil, wavDecodeError{msg: fmt.Sprintf("decode synthesized wav: %v", err)}
-	}
-	if sr != core.NativeSamplingRate || ch != 1 || bps != 16 {
-		return nil, wavDecodeError{msg: fmt.Sprintf("unexpected native synthesis format: %dHz %dch %dbit", sr, ch, bps)}
-	}
-	return pcm, nil
+	return decodeAndCall(wavBytes)
 }
 
 func writeSynthesisError(w http.ResponseWriter, ctx context.Context, err error) {

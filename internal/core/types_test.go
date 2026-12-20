@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -95,5 +96,39 @@ func TestNormalizeAudioQueryForNative24k(t *testing.T) {
 	}
 	if parsed["outputSamplingRate"] != float64(24000) || parsed["outputStereo"] != false {
 		t.Fatalf("unexpected sampling params: %v", parsed)
+	}
+}
+
+func TestApplyAudioQueryOverridesRejectsNonFinite(t *testing.T) {
+	input := []byte(`{"accent_phrases":[],"speedScale":1.0}`)
+	for _, val := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		v := val
+		if _, err := ApplyAudioQueryOverrides(input, AudioQueryOverrides{SpeedScale: &v}); err == nil {
+			t.Fatalf("expected error for non-finite float %v", v)
+		}
+	}
+}
+
+func BenchmarkApplyAudioQueryOverrides(b *testing.B) {
+	input := []byte(`{"accent_phrases":[],"speedScale":1.0,"pitchScale":0.0,"intonationScale":1.0,"volumeScale":1.0,"prePhonemeLength":0.1,"postPhonemeLength":0.1}`)
+	speed := 1.25
+	pitch := 0.05
+	inton := 1.1
+	vol := 0.8
+	pre := 0.0
+	post := 0.05
+	ov := AudioQueryOverrides{
+		SpeedScale:        &speed,
+		PitchScale:        &pitch,
+		IntonationScale:   &inton,
+		VolumeScale:       &vol,
+		PrePhonemeLength:  &pre,
+		PostPhonemeLength: &post,
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ApplyAudioQueryOverrides(input, ov); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -5,7 +5,10 @@ package core
 // Synthesizer is a non-CGO stub implementation that satisfies Engine on non-Linux/non-CGO builds.
 type Synthesizer struct{}
 
-var _ Engine = (*Synthesizer)(nil)
+var (
+	_ Engine         = (*Synthesizer)(nil)
+	_ BorrowedEngine = (*Synthesizer)(nil)
+)
 
 // NewSynthesizer returns ErrUnsupportedPlatform on non-Linux or non-CGO builds.
 func NewSynthesizer(Config) (*Synthesizer, error) {
@@ -32,5 +35,11 @@ func (*Synthesizer) TTS(string, uint32, bool) ([]byte, error) {
 }
 func (*Synthesizer) RenderPCM([]byte, uint32, bool) ([]byte, error) {
 	return nil, ErrUnsupportedPlatform
+}
+func (*Synthesizer) SynthesisWith([]byte, uint32, bool, func([]byte) error) error {
+	return ErrUnsupportedPlatform
+}
+func (*Synthesizer) RenderPCMWith([]byte, uint32, bool, func([]byte) error) error {
+	return ErrUnsupportedPlatform
 }
 func (*Synthesizer) Close() error { return nil }
