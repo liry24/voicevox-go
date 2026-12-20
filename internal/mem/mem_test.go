@@ -72,3 +72,15 @@ func TestAllocator(t *testing.T) {
 		t.Fatalf("DefaultReclaimer.Allocator() = %q, want %q", recGot, got)
 	}
 }
+
+func TestPurgeAllocatorAndPurgeAll(t *testing.T) {
+	if err := PurgeAllocator(); err != nil {
+		t.Fatalf("PurgeAllocator: %v", err)
+	}
+	if err := (DefaultReclaimer{}).PurgeAllocator(); err != nil {
+		t.Fatalf("DefaultReclaimer.PurgeAllocator: %v", err)
+	}
+	if err := PurgeAll(); err != nil {
+		t.Fatalf("PurgeAll: %v", err)
+	}
+}

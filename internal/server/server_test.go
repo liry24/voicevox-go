@@ -122,10 +122,12 @@ func (e *stubEngine) RenderPCM(query []byte, _ uint32, _ bool) ([]byte, error) {
 func (e *stubEngine) Close() error { return nil }
 
 type stubReclaimer struct {
-	purgeCount int
+	purgeCount          int
+	purgeAllocatorCount int
 }
 
 func (r *stubReclaimer) Purge() error                   { r.purgeCount++; return nil }
+func (r *stubReclaimer) PurgeAllocator() error          { r.purgeAllocatorCount++; return nil }
 func (r *stubReclaimer) DropPageCache(string) error     { return nil }
 func (r *stubReclaimer) CurrentRSSMB() (float64, error) { return 42.5, nil }
 func (r *stubReclaimer) Allocator() string              { return "jemalloc" }
