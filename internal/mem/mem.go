@@ -9,6 +9,7 @@ import (
 // Reclaimer manages OS-level memory reclamation and process RSS inspection.
 type Reclaimer interface {
 	Purge() error
+	PurgeAllocator() error
 	DropPageCache(path string) error
 	CurrentRSSMB() (float64, error)
 	Allocator() string
@@ -17,9 +18,14 @@ type Reclaimer interface {
 // DefaultReclaimer delegates to platform-specific memory reclamation and RSS measurement.
 type DefaultReclaimer struct{}
 
-// Purge returns unused allocator arenas to the OS immediately.
+// Purge returns unused native and Go runtime allocator pages to the OS immediately.
 func (DefaultReclaimer) Purge() error {
 	return Purge()
+}
+
+// PurgeAllocator returns unused native allocator pages without running debug.FreeOSMemory().
+func (DefaultReclaimer) PurgeAllocator() error {
+	return PurgeAllocator()
 }
 
 // DropPageCache advises the kernel to drop page cache entries for the given file.

@@ -708,7 +708,8 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 			}
 			unloadErr := p.loader.UnloadVoiceModel(victimID)
 			if unloadErr == nil {
-				_ = p.reclaimer.Purge()
+				// Avoid synchronous debug.FreeOSMemory() STW GC while holding loadMu during eviction.
+				_ = p.reclaimer.PurgeAllocator()
 			}
 
 			p.mu.Lock()

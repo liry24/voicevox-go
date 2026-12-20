@@ -153,12 +153,18 @@ func (l *fakeLoader) IsLoaded(id core.ModelID) bool {
 }
 
 type fakeReclaimer struct {
-	rssMB      atomic.Int64
-	purgeCalls atomic.Int32
+	rssMB               atomic.Int64
+	purgeCalls          atomic.Int32
+	purgeAllocatorCalls atomic.Int32
 }
 
 func (r *fakeReclaimer) Purge() error {
 	r.purgeCalls.Add(1)
+	return nil
+}
+
+func (r *fakeReclaimer) PurgeAllocator() error {
+	r.purgeAllocatorCalls.Add(1)
 	return nil
 }
 
@@ -937,4 +943,49 @@ func TestPoolIdleStateAndResolverHooks(t *testing.T) {
 	}
 
 	_ = p.Close()
+}
+
+func TestPoolEvictionUsesPurgeAllocatorNotFullPurge(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 2)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.BaseSlots = 1
+	cfg.MaxSlots = 1
+	cfg.MinDwellTTL = 10 * time.Second
+	cfg.Clock = clk
+
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+	l0, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0.Release()
+
+	clk.Advance(15 * time.Second)
+	l1, err := p.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1.Release()
+
+	if got := reclaimer.purgeAllocatorCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 PurgeAllocator call on eviction, got %d", got)
+	}
+	if got := reclaimer.purgeCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 full Purge calls on eviction, got %d", got)
+	}
+
+	// Explicit Unload must still trigger full Purge (including Go heap scavenge).
+	if _, err := p.UnloadAll(); err != nil {
+		t.Fatal(err)
+	}
+	if got := reclaimer.purgeCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 full Purge call on UnloadAll, got %d", got)
+	}
 }
