@@ -167,6 +167,7 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		Catalog:       cat,
 		CacheDir:      cacheDir,
 		MaxCacheBytes: int64(cfg.LazyCacheMaxMB) << 20,
+		VerifyMode:    cfg.CacheVerifyMode,
 		BaseURL:       cfg.VVMBaseURL,
 		WorkerCtx:     bgCtx,
 		HTTPClient:    deps.HTTPClient,

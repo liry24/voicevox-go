@@ -116,7 +116,7 @@ func TestLoadConfigWorkerAndLazyDefaults(t *testing.T) {
 	if cfg.WatchStdin || cfg.IdleExitTTL != 0 || cfg.AllowExitOnUnload {
 		t.Fatalf("unexpected worker defaults: %+v", cfg)
 	}
-	if cfg.LazyVVMTier != "" || cfg.LazyCacheDir != "/var/cache/voicevox/models" || cfg.LazyCacheMaxMB != 512 {
+	if cfg.LazyVVMTier != "" || cfg.LazyCacheDir != "/var/cache/voicevox/models" || cfg.LazyCacheMaxMB != 512 || cfg.CacheVerifyMode != "mtime" {
 		t.Fatalf("unexpected lazy defaults: %+v", cfg)
 	}
 	if cfg.VVMBaseURL != "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1" {
@@ -136,6 +136,7 @@ func TestLoadConfigWorkerAndLazyOverrides(t *testing.T) {
 		"VV_LAZY_VVM_TIER":        "commercial",
 		"VV_LAZY_CACHE_DIR":       "/data/vvm-cache",
 		"VV_LAZY_CACHE_MAX_MB":    "1024",
+		"VV_CACHE_VERIFY_MODE":    "always",
 		"VV_VVM_BASE_URL":         "https://mirror.example.com/vvm///",
 		"VV_ACQUIRE_WAIT_TIMEOUT": "0s",
 	}
@@ -149,7 +150,7 @@ func TestLoadConfigWorkerAndLazyOverrides(t *testing.T) {
 	if !cfg.WatchStdin || cfg.IdleExitTTL != 3*time.Minute || !cfg.AllowExitOnUnload {
 		t.Fatalf("expected auto AllowExitOnUnload=true and worker flags set, got %+v", cfg)
 	}
-	if cfg.LazyVVMTier != "commercial" || cfg.LazyCacheDir != "/data/vvm-cache" || cfg.LazyCacheMaxMB != 1024 {
+	if cfg.LazyVVMTier != "commercial" || cfg.LazyCacheDir != "/data/vvm-cache" || cfg.LazyCacheMaxMB != 1024 || cfg.CacheVerifyMode != "always" {
 		t.Fatalf("unexpected lazy config: %+v", cfg)
 	}
 	if cfg.VVMBaseURL != "https://mirror.example.com/vvm" {
@@ -193,6 +194,7 @@ func TestLoadConfigWorkerAndLazyValidationErrors(t *testing.T) {
 		{"VV_IDLE_EXIT_TTL": "bad"},
 		{"VV_LAZY_VVM_TIER": "enterprise"},
 		{"VV_LAZY_CACHE_MAX_MB": "63"},
+		{"VV_CACHE_VERIFY_MODE": "fast"},
 		{"VV_VVM_BASE_URL": "ftp://example.com/vvm"},
 		{"VV_VVM_BASE_URL": "https://"},
 		{"VV_ACQUIRE_WAIT_TIMEOUT": "-5s"},

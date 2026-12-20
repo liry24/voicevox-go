@@ -39,6 +39,7 @@ type Config struct {
 	LazyVVMTier         string
 	LazyCacheDir        string
 	LazyCacheMaxMB      int
+	CacheVerifyMode     string
 	VVMBaseURL          string
 	AcquireWaitTimeout  time.Duration
 	BaseSlots           int
@@ -67,6 +68,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ModelsDir:           "/var/lib/voicevox/models",
 		LazyCacheDir:        catalog.DefaultLazyCacheDir,
 		LazyCacheMaxMB:      catalog.DefaultLazyCacheMaxMB,
+		CacheVerifyMode:     catalog.DefaultCacheVerifyMode,
 		VVMBaseURL:          catalog.DefaultVVMBaseURL,
 		AcquireWaitTimeout:  pool.DefaultAcquireWaitTimeout,
 		BaseSlots:           pool.DefaultBaseSlots,
@@ -156,6 +158,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if err := parsePositiveIntEnv(getenv, "VV_LAZY_CACHE_MAX_MB", &cfg.LazyCacheMaxMB, minLazyCacheMaxMB); err != nil {
 		return cfg, err
+	}
+	if v := getenv("VV_CACHE_VERIFY_MODE"); strings.TrimSpace(v) != "" {
+		mode, err := catalog.ValidateVerifyMode(v)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.CacheVerifyMode = mode
 	}
 	if v := strings.TrimSpace(getenv("VV_VVM_BASE_URL")); v != "" {
 		parsed, err := url.Parse(v)
