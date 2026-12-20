@@ -391,6 +391,238 @@ func TestModelStoreSoftCapAndEvictOnUnload(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cacheDir, "1.vvm")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected 1.vvm evicted from disk, err=%v", err)
 	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "1.vvm.verified")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected 1.vvm.verified evicted alongside 1.vvm, err=%v", err)
+	}
+}
+
+func TestModelStoreSidecarVerificationModes(t *testing.T) {
+	payload := []byte("valid-model-sidecar-payload-012345")
+	tampered := []byte("BAD!!-model-sidecar-payload-012345")
+	manifest, ids := testManifestWithPayloads(map[string][]byte{"1.vvm": payload})
+
+	var downloads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloads.Add(1)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	cat, err := Build(BuildOptions{Tier: TierFull, Manifest: manifest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+
+	// 1. Initial download writes both 1.vvm and 1.vvm.verified.
+	s1, err := NewModelStore(StoreConfig{
+		Catalog:       cat,
+		CacheDir:      cacheDir,
+		MaxCacheBytes: 1 << 20,
+		BaseURL:       srv.URL,
+		VerifyMode:    VerifyModeMtime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vvmPath, err := s1.ResolvePath(context.Background(), ids["1.vvm"])
+	if err != nil {
+		t.Fatalf("initial ResolvePath: %v", err)
+	}
+	sidecarPath := verifiedSidecarPath(vvmPath)
+	if _, err := os.Stat(sidecarPath); err != nil {
+		t.Fatalf("expected sidecar written after download, err=%v", err)
+	}
+	if downloads.Load() != 1 {
+		t.Fatalf("downloads = %d, want 1", downloads.Load())
+	}
+
+	// 2. Restart simulation (new ModelStore on same cacheDir) skips full SHA-256 in mtime mode.
+	s2, err := NewModelStore(StoreConfig{
+		Catalog:       cat,
+		CacheDir:      cacheDir,
+		MaxCacheBytes: 1 << 20,
+		BaseURL:       srv.URL,
+		VerifyMode:    VerifyModeMtime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.cached[ids["1.vvm"]].verified {
+		t.Fatal("expected valid sidecar to mark cached entry verified during startup scan")
+	}
+	if _, err := s2.ResolvePath(context.Background(), ids["1.vvm"]); err != nil {
+		t.Fatalf("warm ResolvePath: %v", err)
+	}
+	if got := s2.fullVerifyCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 full SHA-256 reads on warm restart, got %d", got)
+	}
+
+	// 3. Changing mtime triggers full SHA-256 rehash and updates the sidecar.
+	fiBefore, err := os.Stat(vvmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTime := fiBefore.ModTime().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(vvmPath, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := NewModelStore(StoreConfig{
+		Catalog:       cat,
+		CacheDir:      cacheDir,
+		MaxCacheBytes: 1 << 20,
+		BaseURL:       srv.URL,
+		VerifyMode:    VerifyModeMtime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3.cached[ids["1.vvm"]].verified {
+		t.Fatal("expected mtime change to invalidate sidecar fast-path")
+	}
+	if _, err := s3.ResolvePath(context.Background(), ids["1.vvm"]); err != nil {
+		t.Fatalf("ResolvePath after mtime change: %v", err)
+	}
+	if got := s3.fullVerifyCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 full SHA-256 read after mtime change, got %d", got)
+	}
+
+	// 4. Corrupt sidecar JSON falls back to full SHA-256 and rewrites a valid sidecar.
+	if err := os.WriteFile(sidecarPath, []byte("{corrupt"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	s4, err := NewModelStore(StoreConfig{
+		Catalog:       cat,
+		CacheDir:      cacheDir,
+		MaxCacheBytes: 1 << 20,
+		BaseURL:       srv.URL,
+		VerifyMode:    VerifyModeMtime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s4.ResolvePath(context.Background(), ids["1.vvm"]); err != nil {
+		t.Fatalf("ResolvePath after corrupt sidecar: %v", err)
+	}
+	if got := s4.fullVerifyCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 full SHA-256 read after corrupt sidecar, got %d", got)
+	}
+	fiAfter, err := os.Stat(vvmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := cat.LookupModel(ids["1.vvm"])
+	if !checkVerifiedSidecar(vvmPath, fiAfter, rec) {
+		t.Fatal("expected sidecar rewritten cleanly after fallback verification")
+	}
+
+	// 5. Same-size content tampering with preserved mtime is caught in always mode and deletes both files before redownload.
+	origMod := fiAfter.ModTime()
+	if err := os.WriteFile(vvmPath, tampered, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(vvmPath, origMod, origMod); err != nil {
+		t.Fatal(err)
+	}
+	s5, err := NewModelStore(StoreConfig{
+		Catalog:       cat,
+		CacheDir:      cacheDir,
+		MaxCacheBytes: 1 << 20,
+		BaseURL:       srv.URL,
+		VerifyMode:    VerifyModeAlways,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s5.cached[ids["1.vvm"]].verified {
+		t.Fatal("expected VerifyModeAlways to force full verification")
+	}
+	if _, err := s5.ResolvePath(context.Background(), ids["1.vvm"]); err != nil {
+		t.Fatalf("ResolvePath in always mode: %v", err)
+	}
+	if got := s5.fullVerifyCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 full SHA-256 read in always mode, got %d", got)
+	}
+	if downloads.Load() != 2 {
+		t.Fatalf("expected tampered file re-downloaded (downloads=%d, want 2)", downloads.Load())
+	}
+	gotBytes, err := os.ReadFile(vvmPath)
+	if err != nil || string(gotBytes) != string(payload) {
+		t.Fatalf("expected clean payload after redownload, err=%v", err)
+	}
+	if _, err := os.Stat(sidecarPath); err != nil {
+		t.Fatalf("expected fresh sidecar after redownload, err=%v", err)
+	}
+}
+
+func TestModelStoreStartupRemovesStaleSidecarTemp(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, ".vvm-verified-12345.tmp")
+	if err := os.WriteFile(stale, []byte("{}"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ := testManifestWithPayloads(map[string][]byte{"1.vvm": []byte("abc")})
+	cat, err := Build(BuildOptions{Tier: TierFull, Manifest: manifest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewModelStore(StoreConfig{Catalog: cat, CacheDir: dir, MaxCacheBytes: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale sidecar temp removed, err=%v", err)
+	}
+}
+
+func TestModelStoreSizeMismatchRemovesSidecar(t *testing.T) {
+	dir := t.TempDir()
+	vvmPath := filepath.Join(dir, "1.vvm")
+	scPath := filepath.Join(dir, "1.vvm.verified")
+	if err := os.WriteFile(vvmPath, []byte("short"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scPath, []byte(`{"size":5,"mtime_unix_nano":1,"sha256":"abc"}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ := testManifestWithPayloads(map[string][]byte{"1.vvm": []byte("much-longer-valid-payload")})
+	cat, err := Build(BuildOptions{Tier: TierFull, Manifest: manifest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewModelStore(StoreConfig{Catalog: cat, CacheDir: dir, MaxCacheBytes: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(vvmPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected size-mismatched 1.vvm removed, err=%v", err)
+	}
+	if _, err := os.Stat(scPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected sidecar removed with size-mismatched 1.vvm, err=%v", err)
+	}
+}
+
+func BenchmarkVerifyCachedFile(b *testing.B) {
+	dir := b.TempDir()
+	payload := make([]byte, 16<<20) // 16 MiB
+	for i := range payload {
+		payload[i] = byte(i * 31)
+	}
+	path := filepath.Join(dir, "bench.vvm")
+	if err := os.WriteFile(path, payload, 0o640); err != nil {
+		b.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	rec := VVMRecord{
+		FileName:  "bench.vvm",
+		SizeBytes: int64(len(payload)),
+		SHA256:    hex.EncodeToString(sum[:]),
+	}
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := verifyCachedFileOnDisk(path, rec); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func assertNoPartFiles(t *testing.T, dir string) {

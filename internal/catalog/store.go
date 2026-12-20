@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/liry24/voicevox-go/internal/core"
@@ -30,7 +32,121 @@ const (
 	DefaultDownloadTimeout = 60 * time.Second
 	// DefaultMaxDownloadBytes caps a single downloaded .vvm file size (256 MiB).
 	DefaultMaxDownloadBytes = int64(256 << 20)
+	// VerifyModeMtime skips full SHA-256 rehashing when size, mtime, and sidecar hash match.
+	VerifyModeMtime = "mtime"
+	// VerifyModeAlways forces full SHA-256 verification on first ResolvePath after startup.
+	VerifyModeAlways = "always"
+	// DefaultCacheVerifyMode is the default VV_CACHE_VERIFY_MODE policy.
+	DefaultCacheVerifyMode = VerifyModeMtime
+
+	sidecarSuffix      = ".verified"
+	sidecarTempPrefix  = ".vvm-verified-"
+	sidecarTempSuffix  = ".tmp"
+	maxSidecarFileSize = 4096
 )
+
+var sha256BufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 1<<20) // 1 MiB
+		return &buf
+	},
+}
+
+type verifiedSidecar struct {
+	Size          int64  `json:"size"`
+	MtimeUnixNano int64  `json:"mtime_unix_nano"`
+	SHA256        string `json:"sha256"`
+}
+
+// ValidateVerifyMode normalizes and validates VV_CACHE_VERIFY_MODE values.
+func ValidateVerifyMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", VerifyModeMtime:
+		return VerifyModeMtime, nil
+	case VerifyModeAlways:
+		return VerifyModeAlways, nil
+	default:
+		return "", fmt.Errorf("invalid VV_CACHE_VERIFY_MODE %q: must be %q or %q", raw, VerifyModeMtime, VerifyModeAlways)
+	}
+}
+
+func verifiedSidecarPath(vvmPath string) string {
+	return vvmPath + sidecarSuffix
+}
+
+func removeSidecar(vvmPath string) {
+	_ = os.Remove(verifiedSidecarPath(vvmPath))
+}
+
+func writeVerifiedSidecar(vvmPath string, fi os.FileInfo, sha256Hex string) error {
+	payload, err := json.Marshal(verifiedSidecar{
+		Size:          fi.Size(),
+		MtimeUnixNano: fi.ModTime().UnixNano(),
+		SHA256:        strings.ToLower(sha256Hex),
+	})
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(vvmPath)
+	tmpFile, err := os.CreateTemp(dir, sidecarTempPrefix+"*"+sidecarTempSuffix)
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(payload); err != nil {
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		tmpFile = nil
+		return err
+	}
+	tmpFile = nil
+	if err := os.Chmod(tmpPath, 0o640); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, verifiedSidecarPath(vvmPath)); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func checkVerifiedSidecar(vvmPath string, fi os.FileInfo, rec VVMRecord) bool {
+	if fi == nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	if rec.SizeBytes > 0 && fi.Size() != rec.SizeBytes {
+		return false
+	}
+	if rec.SHA256 == "" {
+		return true
+	}
+	f, err := os.Open(verifiedSidecarPath(vvmPath))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxSidecarFileSize+1))
+	if err != nil || len(data) == 0 || len(data) > maxSidecarFileSize {
+		return false
+	}
+	var sc verifiedSidecar
+	if err := json.Unmarshal(data, &sc); err != nil {
+		return false
+	}
+	return sc.Size == fi.Size() &&
+		sc.MtimeUnixNano == fi.ModTime().UnixNano() &&
+		strings.ToLower(sc.SHA256) == strings.ToLower(rec.SHA256)
+}
 
 // StoreConfig configures ModelStore local path resolution, lazy downloading, and LRU disk caching.
 type StoreConfig struct {
@@ -40,6 +156,7 @@ type StoreConfig struct {
 	BaseURL          string
 	DownloadTimeout  time.Duration
 	MaxDownloadBytes int64
+	VerifyMode       string
 	WorkerCtx        context.Context
 	HTTPClient       *http.Client
 	Clock            func() time.Time
@@ -79,6 +196,8 @@ type ModelStore struct {
 	baseURL          string
 	downloadTimeout  time.Duration
 	maxDownloadBytes int64
+	verifyMode       string
+	fullVerifyCalls  atomic.Int64
 	workerCtx        context.Context
 	httpClient       *http.Client
 	now              func() time.Time
@@ -112,6 +231,10 @@ func NewModelStore(cfg StoreConfig) (*ModelStore, error) {
 	if maxDownloadBytes <= 0 {
 		maxDownloadBytes = DefaultMaxDownloadBytes
 	}
+	verifyMode, err := ValidateVerifyMode(cfg.VerifyMode)
+	if err != nil {
+		return nil, err
+	}
 	workerCtx := cfg.WorkerCtx
 	if workerCtx == nil {
 		workerCtx = context.Background()
@@ -136,6 +259,7 @@ func NewModelStore(cfg StoreConfig) (*ModelStore, error) {
 		baseURL:          baseURL,
 		downloadTimeout:  downloadTimeout,
 		maxDownloadBytes: maxDownloadBytes,
+		verifyMode:       verifyMode,
 		workerCtx:        workerCtx,
 		httpClient:       httpClient,
 		now:              clock,
@@ -184,7 +308,8 @@ func (s *ModelStore) scanCacheDir(byCacheName map[string]VVMRecord) error {
 		name := entry.Name()
 		fullPath := filepath.Join(s.cacheDir, name)
 
-		if strings.HasPrefix(name, ".vvm-") && strings.HasSuffix(name, ".part") {
+		if (strings.HasPrefix(name, ".vvm-") && strings.HasSuffix(name, ".part")) ||
+			(strings.HasPrefix(name, sidecarTempPrefix) && strings.HasSuffix(name, sidecarTempSuffix)) {
 			if err := os.Remove(fullPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				s.logger.Warn("failed to remove stale VVM temp file", "path", fullPath, "error", err)
 			}
@@ -203,59 +328,64 @@ func (s *ModelStore) scanCacheDir(byCacheName map[string]VVMRecord) error {
 			s.logger.Warn("failed to stat cached VVM", "path", fullPath, "error", err)
 			continue
 		}
-		// Only check file size at startup so cold-disk SHA-256 reads never delay Listen.
-		// Full SHA-256 verification runs lazily on first ResolvePath for each model.
+		// Only check file size and optional sidecar metadata at startup so cold-disk SHA-256 reads
+		// never delay Listen. Full SHA-256 verification runs lazily on first ResolvePath when needed.
 		if rec.SizeBytes > 0 && fi.Size() != rec.SizeBytes {
 			s.logger.Warn("removing size-mismatched cached VVM", "file", name, "actual_bytes", fi.Size(), "expected_bytes", rec.SizeBytes)
 			if rmErr := os.Remove(fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				s.logger.Warn("failed to remove size-mismatched cached VVM", "path", fullPath, "error", rmErr)
 			}
+			removeSidecar(fullPath)
 			continue
 		}
 
+		verified := rec.SHA256 == "" || (s.verifyMode == VerifyModeMtime && checkVerifiedSidecar(fullPath, fi, rec))
 		s.cached[rec.ModelID] = &cachedEntry{
 			id:         rec.ModelID,
 			fileName:   rec.FileName,
 			path:       fullPath,
 			sizeBytes:  fi.Size(),
 			lastUsedAt: fi.ModTime(),
-			verified:   rec.SHA256 == "",
+			verified:   verified,
 		}
 		s.cachedBytes += fi.Size()
 	}
 	return nil
 }
 
-func verifyCachedFileOnDisk(path string, rec VVMRecord) error {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	return verifyCachedFile(path, fi.Size(), rec)
-}
-
-func verifyCachedFile(path string, size int64, rec VVMRecord) error {
-	if rec.SizeBytes > 0 && size != rec.SizeBytes {
-		return fmt.Errorf("size mismatch: got %d, want %d", size, rec.SizeBytes)
-	}
-	if rec.SHA256 == "" {
-		return nil
-	}
+func verifyCachedFileOnDisk(path string, rec VVMRecord) (os.FileInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer f.Close()
 
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("cached VVM %q is not a regular file", path)
+	}
+	if rec.SizeBytes > 0 && fi.Size() != rec.SizeBytes {
+		return nil, fmt.Errorf("size mismatch: got %d, want %d", fi.Size(), rec.SizeBytes)
+	}
+	if rec.SHA256 == "" {
+		return fi, nil
+	}
+
+	bufPtr := sha256BufPool.Get().(*[]byte)
+	defer sha256BufPool.Put(bufPtr)
+
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
+	if _, err := io.CopyBuffer(h, f, *bufPtr); err != nil {
+		return nil, err
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if sum != strings.ToLower(rec.SHA256) {
-		return fmt.Errorf("sha256 mismatch: got %s, want %s", sum, strings.ToLower(rec.SHA256))
+		return nil, fmt.Errorf("sha256 mismatch: got %s, want %s", sum, strings.ToLower(rec.SHA256))
 	}
-	return nil
+	return fi, nil
 }
 
 // SetActiveChecker installs the callback used to avoid evicting models currently active in the pool.
@@ -287,6 +417,7 @@ func (s *ModelStore) ResolvePath(ctx context.Context, id core.ModelID) (string, 
 					return path, nil
 				}
 				// Cached file disappeared externally; purge metadata and retry via download.
+				removeSidecar(path)
 				s.mu.Lock()
 				if cur, still := s.cached[id]; still && cur.path == path {
 					s.cachedBytes -= cur.sizeBytes
@@ -315,7 +446,24 @@ func (s *ModelStore) ResolvePath(ctx context.Context, id core.ModelID) (string, 
 			rec, _ := s.catalog.LookupModel(id)
 			s.mu.Unlock()
 
-			verifyErr := verifyCachedFileOnDisk(path, rec)
+			var (
+				verifiedFI os.FileInfo
+				verifyErr  error
+			)
+			if s.verifyMode == VerifyModeMtime {
+				if fi, statErr := os.Stat(path); statErr == nil && checkVerifiedSidecar(path, fi, rec) {
+					verifiedFI = fi
+				}
+			}
+			if verifiedFI == nil {
+				s.fullVerifyCalls.Add(1)
+				verifiedFI, verifyErr = verifyCachedFileOnDisk(path, rec)
+				if verifyErr == nil && rec.SHA256 != "" {
+					if scErr := writeVerifiedSidecar(path, verifiedFI, rec.SHA256); scErr != nil {
+						s.logger.Warn("failed to write VVM verification sidecar", "file", rec.FileName, "error", scErr)
+					}
+				}
+			}
 
 			s.mu.Lock()
 			delete(s.verifying, id)
@@ -334,6 +482,7 @@ func (s *ModelStore) ResolvePath(ctx context.Context, id core.ModelID) (string, 
 					s.logger.Warn("failed to remove corrupt cached VVM", "path", path, "error", rmErr)
 				}
 			}
+			removeSidecar(path)
 			if cur, still := s.cached[id]; still && cur.path == path {
 				s.cachedBytes -= cur.sizeBytes
 				if s.cachedBytes < 0 {
@@ -505,6 +654,13 @@ func (s *ModelStore) downloadAndVerify(rec VVMRecord) (string, error) {
 		return "", fmt.Errorf("commit VVM %s: %w", rec.FileName, err)
 	}
 	committed = true
+	if fi, statErr := os.Stat(finalPath); statErr == nil {
+		if scErr := writeVerifiedSidecar(finalPath, fi, sum); scErr != nil {
+			s.logger.Warn("failed to write VVM verification sidecar", "file", rec.FileName, "error", scErr)
+		}
+	} else {
+		s.logger.Warn("failed to stat downloaded VVM for sidecar", "file", rec.FileName, "error", statErr)
+	}
 	s.logger.Info("downloaded lazy VVM", "file", rec.FileName, "size_bytes", written, "sha256", sum)
 	return finalPath, nil
 }
@@ -565,6 +721,7 @@ func (s *ModelStore) evictOverCapLocked(keepID *core.ModelID) {
 			s.logger.Warn("failed to evict cached VVM", "file", e.fileName, "error", err)
 			continue
 		}
+		removeSidecar(e.path)
 		s.cachedBytes -= e.sizeBytes
 		if s.cachedBytes < 0 {
 			s.cachedBytes = 0
