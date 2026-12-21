@@ -1235,3 +1235,58 @@ func TestV1TTSStreamingErrorsAndCancel(t *testing.T) {
 		}
 	}
 }
+
+func TestV1TTSDefaultBitrateIs32kbpsAndStreamPoolBounds(t *testing.T) {
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &stubEngine{idByPath: map[string]core.ModelID{p0: id0}, loaded: make(map[core.ModelID]bool)}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	defer p.Close()
+
+	var seenBitrate atomic.Int64
+	srv := New(Deps{
+		Catalog:   cat,
+		Pool:      p,
+		Engine:    eng,
+		Reclaimer: &stubReclaimer{},
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			seenBitrate.Store(int64(bitrate))
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テストです。","style_id":3}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if got := seenBitrate.Load(); got != 32000 {
+		t.Fatalf("default opus bitrate = %d, want 32000", got)
+	}
+
+	// Oversized buffer is dropped instead of pooled.
+	oversized := make([]byte, streamPCMBufMaxCap+1024)
+	putStreamPCMBuf(&oversized)
+	bp := getStreamPCMBuf(128)
+	if cap(*bp) > streamPCMBufMaxCap {
+		t.Fatalf("expected oversized buffer dropped from pool, got cap=%d", cap(*bp))
+	}
+	putStreamPCMBuf(bp)
+}

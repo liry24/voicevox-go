@@ -797,9 +797,55 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(opusStream)
 }
 
+const (
+	streamPCMBufInitialCap = 64 * 1024
+	streamPCMBufMaxCap     = 512 * 1024
+)
+
+var streamPCMBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, streamPCMBufInitialCap)
+		return &b
+	},
+}
+
+func getStreamPCMBuf(n int) *[]byte {
+	if n <= 0 {
+		return nil
+	}
+	if n > streamPCMBufMaxCap {
+		b := make([]byte, n)
+		return &b
+	}
+	bp := streamPCMBufPool.Get().(*[]byte)
+	b := *bp
+	if cap(b) < n {
+		b = make([]byte, n)
+	} else {
+		b = b[:n]
+	}
+	*bp = b
+	return bp
+}
+
+func putStreamPCMBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > streamPCMBufMaxCap {
+		return
+	}
+	*bp = (*bp)[:0]
+	streamPCMBufPool.Put(bp)
+}
+
 type ttsChunkResult struct {
-	pcm []byte
+	buf *[]byte
 	err error
+}
+
+func (r ttsChunkResult) pcmBytes() []byte {
+	if r.buf == nil {
+		return nil
+	}
+	return *r.buf
 }
 
 func (s *Server) handleV1TTSStream(
@@ -820,17 +866,18 @@ func (s *Server) handleV1TTSStream(
 		defer close(ch)
 		defer lease.Release()
 		for i, chunk := range chunks {
-			var owned []byte
+			var owned *[]byte
 			err := synthChunkWith(pipeCtx, i, chunk, func(pcm []byte) error {
 				if len(pcm) > 0 {
-					owned = make([]byte, len(pcm))
-					copy(owned, pcm)
+					owned = getStreamPCMBuf(len(pcm))
+					copy(*owned, pcm)
 				}
 				return nil
 			})
 			select {
-			case ch <- ttsChunkResult{pcm: owned, err: err}:
+			case ch <- ttsChunkResult{buf: owned, err: err}:
 			case <-pipeCtx.Done():
+				putStreamPCMBuf(owned)
 				return
 			}
 			if err != nil {
@@ -841,6 +888,9 @@ func (s *Server) handleV1TTSStream(
 	defer func() {
 		pipeCancel()
 		<-done
+		for rem := range ch {
+			putStreamPCMBuf(rem.buf)
+		}
 	}()
 
 	first, ok := <-ch
@@ -848,19 +898,24 @@ func (s *Server) handleV1TTSStream(
 		return
 	}
 	if first.err != nil {
+		putStreamPCMBuf(first.buf)
 		writeSynthesisError(w, r.Context(), first.err)
 		return
 	}
 
 	enc, err := s.opusPool.Acquire(bitrate)
 	if err != nil {
+		putStreamPCMBuf(first.buf)
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("create opus encoder: %v", err))
 		return
 	}
 	defer s.opusPool.Release(bitrate, enc)
 
 	se := opus.NewStreamEncoder(enc)
-	outBuf, err := se.WritePCM(first.pcm, make([]byte, 0, max(256, len(first.pcm)/8)))
+	firstPCM := first.pcmBytes()
+	outBuf, err := se.WritePCM(firstPCM, make([]byte, 0, max(256, len(firstPCM)/8)))
+	putStreamPCMBuf(first.buf)
+	first.buf = nil
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("encode opus stream: %v", err))
 		return
@@ -880,19 +935,27 @@ func (s *Server) handleV1TTSStream(
 
 	for res := range ch {
 		if res.err != nil {
+			putStreamPCMBuf(res.buf)
 			if r.Context().Err() != nil {
 				return
 			}
 			s.logger.Warn("streaming /v1/tts aborted after chunk error", "error", res.err)
 			pipeCancel()
 			<-done
+			for rem := range ch {
+				putStreamPCMBuf(rem.buf)
+			}
 			panic(http.ErrAbortHandler)
 		}
-		outBuf, err = se.WritePCM(res.pcm, outBuf[:0])
+		outBuf, err = se.WritePCM(res.pcmBytes(), outBuf[:0])
+		putStreamPCMBuf(res.buf)
 		if err != nil {
 			s.logger.Warn("streaming /v1/tts aborted after opus encode error", "error", err)
 			pipeCancel()
 			<-done
+			for rem := range ch {
+				putStreamPCMBuf(rem.buf)
+			}
 			panic(http.ErrAbortHandler)
 		}
 		if len(outBuf) > 0 {
@@ -913,6 +976,9 @@ func (s *Server) handleV1TTSStream(
 		s.logger.Warn("streaming /v1/tts aborted after opus flush error", "error", err)
 		pipeCancel()
 		<-done
+		for rem := range ch {
+			putStreamPCMBuf(rem.buf)
+		}
 		panic(http.ErrAbortHandler)
 	}
 	if len(outBuf) > 0 {

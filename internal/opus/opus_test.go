@@ -8,6 +8,9 @@ import (
 )
 
 func TestValidateBitrate(t *testing.T) {
+	if DefaultBitrate != 32000 {
+		t.Fatalf("DefaultBitrate = %d, want 32000", DefaultBitrate)
+	}
 	br, err := ValidateBitrate(0)
 	if err != nil || br != DefaultBitrate {
 		t.Fatalf("ValidateBitrate(0) = (%d, %v), want (%d, nil)", br, err, DefaultBitrate)
@@ -155,6 +158,69 @@ func TestStreamEncoderMatchesSingleShotAcrossUnalignedChunks(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("stream output mismatch:\ngot:  %x\nwant: %x", got, want)
+	}
+}
+
+type fakeBatchEncoder struct {
+	fakeFrameEncoder
+	batchCalls int
+	batchBytes int
+}
+
+func (e *fakeBatchEncoder) EncodePCMFramesAppend(dst []byte, pcm []byte) ([]byte, error) {
+	if len(pcm)%FrameBytes != 0 {
+		return dst, errors.New("non-frame-multiple PCM")
+	}
+	e.batchCalls++
+	e.batchBytes += len(pcm)
+	var lenBuf [4]byte
+	for off := 0; off < len(pcm); off += FrameBytes {
+		binary.LittleEndian.PutUint32(lenBuf[:], 2)
+		dst = append(dst, lenBuf[:]...)
+		first := pcm[off]
+		last := pcm[off+FrameBytes-2]
+		dst = append(dst, first, last)
+	}
+	return dst, nil
+}
+
+func TestStreamEncoderDispatchesBatchAndMatchesSingleShot(t *testing.T) {
+	const totalSamples = 2100 // 4 full frames (1920 samples) + 180 trailing samples
+	pcm := make([]byte, totalSamples*2)
+	for i := 0; i < totalSamples; i++ {
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(i+1))
+	}
+
+	singleEnc := &fakeFrameEncoder{}
+	want, err := singleEnc.EncodePCMToLengthPrefixed(pcm)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unaligned split containing a 3-frame contiguous slice in a single WritePCM call.
+	splits := []int{0, 200, 200 + 3*FrameBytes + 120, len(pcm)}
+	batchEnc := &fakeBatchEncoder{}
+	se := NewStreamEncoder(batchEnc)
+	var got []byte
+	for i := 0; i < len(splits)-1; i++ {
+		got, err = se.WritePCM(pcm[splits[i]:splits[i+1]], got)
+		if err != nil {
+			t.Fatalf("WritePCM(%d:%d): %v", splits[i], splits[i+1], err)
+		}
+	}
+	got, err = se.Flush(got)
+	if err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("batch stream output mismatch:\ngot:  %x\nwant: %x", got, want)
+	}
+	if batchEnc.batchCalls != 1 || batchEnc.batchBytes != 2*FrameBytes {
+		t.Fatalf("expected 1 batch call with %d bytes, got calls=%d bytes=%d", 2*FrameBytes, batchEnc.batchCalls, batchEnc.batchBytes)
+	}
+	// 2 carried frames completed during WritePCM + 1 zero-padded final frame on Flush.
+	if batchEnc.frameCalls != 3 {
+		t.Fatalf("expected 3 per-frame fallback calls for carried/flushed frames, got %d", batchEnc.frameCalls)
 	}
 }
 
