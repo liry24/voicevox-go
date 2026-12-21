@@ -179,6 +179,8 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		return err
 	}
 
+	purgeOnEvict := cfg.PurgeOnEvict
+	freeOSMemOnIdle := cfg.FreeOSMemOnIdle
 	vvmPool := pool.New(cat, synth, reclaimer, pool.Config{
 		BaseSlots:           cfg.BaseSlots,
 		MaxSlots:            cfg.MaxSlots,
@@ -187,6 +189,8 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		MinDwellTTL:         cfg.MinDwellTTL,
 		UnclaimedPrewarmTTL: cfg.UnclaimedPrewarmTTL,
 		MaxRSSMB:            cfg.MaxRSSMB,
+		PurgeOnEvict:        &purgeOnEvict,
+		FreeOSMemOnIdle:     &freeOSMemOnIdle,
 		AcquireWaitTimeout:  cfg.AcquireWaitTimeout,
 		PathResolver:        store,
 		BaseContext:         bgCtx,

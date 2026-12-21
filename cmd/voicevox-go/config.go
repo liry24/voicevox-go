@@ -49,6 +49,8 @@ type Config struct {
 	MinDwellTTL         time.Duration
 	UnclaimedPrewarmTTL time.Duration
 	MaxRSSMB            int
+	PurgeOnEvict        bool
+	FreeOSMemOnIdle     bool
 	MaxChunkRunes       int
 	MaxTextRunes        int
 	MaxAudioQueryRunes  int
@@ -78,6 +80,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		MinDwellTTL:         pool.DefaultMinDwellTTL,
 		UnclaimedPrewarmTTL: pool.DefaultUnclaimedPrewarmTTL,
 		MaxRSSMB:            pool.DefaultMaxRSSMB,
+		PurgeOnEvict:        true,
+		FreeOSMemOnIdle:     true,
 		MaxChunkRunes:       chunker.DefaultMaxRunes,
 		MaxTextRunes:        server.DefaultMaxTextRunes,
 		LogLevel:            slog.LevelInfo,
@@ -214,6 +218,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if strings.TrimSpace(getenv("VV_MIN_DWELL_TTL")) != "" && cfg.MinDwellTTL == 0 {
 		cfg.MinDwellTTL = -1
+	}
+
+	if err := parseBoolEnv(getenv, "VV_PURGE_ON_EVICT", &cfg.PurgeOnEvict); err != nil {
+		return cfg, err
+	}
+	if err := parseBoolEnv(getenv, "VV_FREE_OS_MEM_ON_IDLE", &cfg.FreeOSMemOnIdle); err != nil {
+		return cfg, err
 	}
 
 	if err := parsePositiveIntEnv(getenv, "VV_MAX_CHUNK_RUNES", &cfg.MaxChunkRunes, 10); err != nil {

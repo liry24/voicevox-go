@@ -37,6 +37,8 @@ var (
 	ErrPoolExhausted = errors.New("all VVM slots are busy with active inference")
 	// ErrClosed indicates the pool has been closed.
 	ErrClosed = errors.New("VVM pool is closed")
+	// ErrInvalidPolicy indicates an invalid dynamic policy update.
+	ErrInvalidPolicy = errors.New("invalid pool policy")
 
 	errSkippedPoolBusy = errors.New("skipped prewarm because pool is busy")
 )
@@ -87,11 +89,45 @@ type Config struct {
 	CohortFloorTTL time.Duration
 	// AcquireWaitTimeout bounds waiting when all slots are busy. 0 uses DefaultAcquireWaitTimeout; negative disables waiting.
 	AcquireWaitTimeout time.Duration
-	PathResolver       PathResolver
-	BaseContext        context.Context
-	Clock              Clock
-	Logger             *slog.Logger
+	// PurgeOnEvict controls whether native allocator arenas are purged after eviction or deferred unload.
+	// Nil defaults to true.
+	PurgeOnEvict *bool
+	// FreeOSMemOnIdle controls whether full native + Go heap reclamation (debug.FreeOSMemory)
+	// runs when a slot expires on idle TTL. Nil defaults to true.
+	FreeOSMemOnIdle *bool
+	PathResolver    PathResolver
+	BaseContext     context.Context
+	Clock           Clock
+	Logger          *slog.Logger
 }
+
+// PolicyUpdate holds optional fields for dynamically updating pool residency policy via PUT /v1/pool/policy.
+type PolicyUpdate struct {
+	BaseSlots           *int
+	MaxSlots            *int
+	BaseIdleTTL         *time.Duration
+	BurstIdleTTL        *time.Duration
+	MinDwellTTL         *time.Duration
+	UnclaimedPrewarmTTL *time.Duration
+	MaxRSSMB            *int
+	PurgeOnEvict        *bool
+	FreeOSMemOnIdle     *bool
+}
+
+// PolicySnapshot reports the active dynamic pool residency policy.
+type PolicySnapshot struct {
+	BaseSlots                  int     `json:"base_slots"`
+	MaxSlots                   int     `json:"max_slots"`
+	BaseIdleTTLSeconds         float64 `json:"base_idle_ttl_seconds"`
+	BurstIdleTTLSeconds        float64 `json:"burst_idle_ttl_seconds"`
+	MinDwellTTLSeconds         float64 `json:"min_dwell_ttl_seconds"`
+	UnclaimedPrewarmTTLSeconds float64 `json:"unclaimed_prewarm_ttl_seconds"`
+	MaxRSSMB                   int     `json:"max_rss_mb"`
+	PurgeOnEvict               bool    `json:"purge_on_evict"`
+	FreeOSMemOnIdle            bool    `json:"free_os_mem_on_idle"`
+}
+
+const maxPolicySlots = 64
 
 // DefaultConfig returns the specification's default pool parameters.
 func DefaultConfig() Config {
@@ -174,6 +210,7 @@ type slot struct {
 // Callers MUST invoke Release() once inference completes.
 type Lease struct {
 	ModelID core.ModelID
+	Hit     bool
 	pool    *Pool
 	once    sync.Once
 }
@@ -223,18 +260,22 @@ type SlotStatus struct {
 
 // StatusSnapshot captures the current runtime pool state and cumulative counters.
 type StatusSnapshot struct {
-	LoadedSlots     int          `json:"loaded_slots"`
-	BaseSlots       int          `json:"base_slots"`
-	MaxSlots        int          `json:"max_slots"`
-	MaxRSSMB        int          `json:"max_rss_mb"`
-	RSSMB           float64      `json:"rss_mb"`
-	Hits            uint64       `json:"hits"`
-	Loads           uint64       `json:"loads"`
-	Reloads         uint64       `json:"reloads"`
-	Evictions       uint64       `json:"evictions"`
-	ExplicitUnloads uint64       `json:"explicit_unloads"`
-	SkippedPoolBusy uint64       `json:"skipped_pool_busy"`
-	Slots           []SlotStatus `json:"slots"`
+	LoadedSlots         int          `json:"loaded_slots"`
+	BaseSlots           int          `json:"base_slots"`
+	MaxSlots            int          `json:"max_slots"`
+	BaseIdleTTLSeconds  float64      `json:"base_idle_ttl_seconds"`
+	BurstIdleTTLSeconds float64      `json:"burst_idle_ttl_seconds"`
+	MaxRSSMB            int          `json:"max_rss_mb"`
+	PurgeOnEvict        bool         `json:"purge_on_evict"`
+	FreeOSMemOnIdle     bool         `json:"free_os_mem_on_idle"`
+	RSSMB               float64      `json:"rss_mb"`
+	Hits                uint64       `json:"hits"`
+	Loads               uint64       `json:"loads"`
+	Reloads             uint64       `json:"reloads"`
+	Evictions           uint64       `json:"evictions"`
+	ExplicitUnloads     uint64       `json:"explicit_unloads"`
+	SkippedPoolBusy     uint64       `json:"skipped_pool_busy"`
+	Slots               []SlotStatus `json:"slots"`
 }
 
 type loadMode uint8
@@ -260,16 +301,18 @@ type Pool struct {
 	loadMu sync.Mutex // serializes miss/admission/eviction decisions without blocking cache hits
 	mu     sync.Mutex
 
-	slots         map[core.ModelID]*slot
-	unloading     map[core.ModelID]chan struct{}
-	everLoaded    map[core.ModelID]bool
-	loadingModels map[core.ModelID]int
-	waitingModels map[core.ModelID]int
-	loadingCount  int
-	waitingCount  int
-	lastIdleAt    time.Time
-	slotNotify    chan struct{}
-	closed        bool
+	slots           map[core.ModelID]*slot
+	unloading       map[core.ModelID]chan struct{}
+	everLoaded      map[core.ModelID]bool
+	loadingModels   map[core.ModelID]int
+	waitingModels   map[core.ModelID]int
+	loadingCount    int
+	waitingCount    int
+	lastIdleAt      time.Time
+	slotNotify      chan struct{}
+	closed          bool
+	purgeOnEvict    bool
+	freeOSMemOnIdle bool
 
 	hits            uint64
 	loads           uint64
@@ -289,22 +332,181 @@ func New(cat *catalog.Catalog, loader ModelLoader, reclaimer mem.Reclaimer, cfg 
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	return &Pool{
-		cfg:           cfg,
-		catalog:       cat,
-		loader:        loader,
-		resolver:      cfg.PathResolver,
-		baseCtx:       cfg.BaseContext,
-		reclaimer:     reclaimer,
-		logger:        logger,
-		slots:         make(map[core.ModelID]*slot),
-		unloading:     make(map[core.ModelID]chan struct{}),
-		everLoaded:    make(map[core.ModelID]bool),
-		loadingModels: make(map[core.ModelID]int),
-		waitingModels: make(map[core.ModelID]int),
-		lastIdleAt:    cfg.Clock.Now(),
-		slotNotify:    make(chan struct{}),
+	purgeOnEvict := true
+	if cfg.PurgeOnEvict != nil {
+		purgeOnEvict = *cfg.PurgeOnEvict
 	}
+	freeOSMemOnIdle := true
+	if cfg.FreeOSMemOnIdle != nil {
+		freeOSMemOnIdle = *cfg.FreeOSMemOnIdle
+	}
+	return &Pool{
+		cfg:             cfg,
+		catalog:         cat,
+		loader:          loader,
+		resolver:        cfg.PathResolver,
+		baseCtx:         cfg.BaseContext,
+		reclaimer:       reclaimer,
+		logger:          logger,
+		slots:           make(map[core.ModelID]*slot),
+		unloading:       make(map[core.ModelID]chan struct{}),
+		everLoaded:      make(map[core.ModelID]bool),
+		loadingModels:   make(map[core.ModelID]int),
+		waitingModels:   make(map[core.ModelID]int),
+		lastIdleAt:      cfg.Clock.Now(),
+		slotNotify:      make(chan struct{}),
+		purgeOnEvict:    purgeOnEvict,
+		freeOSMemOnIdle: freeOSMemOnIdle,
+	}
+}
+
+// Policy returns a snapshot of the pool's active dynamic residency policy.
+func (p *Pool) Policy() PolicySnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.policySnapshotLocked()
+}
+
+func (p *Pool) policySnapshotLocked() PolicySnapshot {
+	return PolicySnapshot{
+		BaseSlots:                  p.cfg.BaseSlots,
+		MaxSlots:                   p.cfg.MaxSlots,
+		BaseIdleTTLSeconds:         p.cfg.BaseIdleTTL.Seconds(),
+		BurstIdleTTLSeconds:        p.cfg.BurstIdleTTL.Seconds(),
+		MinDwellTTLSeconds:         p.cfg.MinDwellTTL.Seconds(),
+		UnclaimedPrewarmTTLSeconds: p.cfg.UnclaimedPrewarmTTL.Seconds(),
+		MaxRSSMB:                   p.cfg.MaxRSSMB,
+		PurgeOnEvict:               p.purgeOnEvict,
+		FreeOSMemOnIdle:            p.freeOSMemOnIdle,
+	}
+}
+
+// UpdatePolicy validates and atomically updates mutable slot, TTL, RSS, and purge flags.
+// Idle slots have their timers rescheduled when TTLs change, and blocked Acquire waiters wake
+// immediately if capacity increased.
+func (p *Pool) UpdatePolicy(u PolicyUpdate) (PolicySnapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return PolicySnapshot{}, ErrClosed
+	}
+
+	next := p.cfg
+	nextPurge := p.purgeOnEvict
+	nextFree := p.freeOSMemOnIdle
+	ttlChanged := false
+
+	if u.BaseSlots != nil {
+		if *u.BaseSlots < 1 || *u.BaseSlots > maxPolicySlots {
+			return PolicySnapshot{}, fmt.Errorf("%w: base_slots must be between 1 and %d", ErrInvalidPolicy, maxPolicySlots)
+		}
+		next.BaseSlots = *u.BaseSlots
+	}
+	if u.MaxSlots != nil {
+		if *u.MaxSlots < 1 || *u.MaxSlots > maxPolicySlots {
+			return PolicySnapshot{}, fmt.Errorf("%w: max_slots must be between 1 and %d", ErrInvalidPolicy, maxPolicySlots)
+		}
+		next.MaxSlots = *u.MaxSlots
+	}
+	if next.MaxSlots < next.BaseSlots {
+		return PolicySnapshot{}, fmt.Errorf("%w: max_slots (%d) must be >= base_slots (%d)", ErrInvalidPolicy, next.MaxSlots, next.BaseSlots)
+	}
+	if u.BaseIdleTTL != nil {
+		if *u.BaseIdleTTL <= 0 {
+			return PolicySnapshot{}, fmt.Errorf("%w: base_idle_ttl must be > 0", ErrInvalidPolicy)
+		}
+		if next.BaseIdleTTL != *u.BaseIdleTTL {
+			next.BaseIdleTTL = *u.BaseIdleTTL
+			ttlChanged = true
+		}
+	}
+	if u.BurstIdleTTL != nil {
+		if *u.BurstIdleTTL <= 0 {
+			return PolicySnapshot{}, fmt.Errorf("%w: burst_idle_ttl must be > 0", ErrInvalidPolicy)
+		}
+		if next.BurstIdleTTL != *u.BurstIdleTTL {
+			next.BurstIdleTTL = *u.BurstIdleTTL
+			ttlChanged = true
+		}
+	}
+	if u.MinDwellTTL != nil {
+		if *u.MinDwellTTL < 0 {
+			return PolicySnapshot{}, fmt.Errorf("%w: min_dwell_ttl must be >= 0", ErrInvalidPolicy)
+		}
+		next.MinDwellTTL = *u.MinDwellTTL
+	}
+	if u.UnclaimedPrewarmTTL != nil {
+		if *u.UnclaimedPrewarmTTL <= 0 {
+			return PolicySnapshot{}, fmt.Errorf("%w: unclaimed_prewarm_ttl must be > 0", ErrInvalidPolicy)
+		}
+		if next.UnclaimedPrewarmTTL != *u.UnclaimedPrewarmTTL {
+			next.UnclaimedPrewarmTTL = *u.UnclaimedPrewarmTTL
+			ttlChanged = true
+		}
+	}
+	if u.MaxRSSMB != nil {
+		if *u.MaxRSSMB < -1 {
+			return PolicySnapshot{}, fmt.Errorf("%w: max_rss_mb must be >= -1", ErrInvalidPolicy)
+		}
+		if *u.MaxRSSMB == 0 {
+			next.MaxRSSMB = -1
+		} else {
+			next.MaxRSSMB = *u.MaxRSSMB
+		}
+	}
+	if u.PurgeOnEvict != nil {
+		nextPurge = *u.PurgeOnEvict
+	}
+	if u.FreeOSMemOnIdle != nil {
+		nextFree = *u.FreeOSMemOnIdle
+	}
+
+	// Assign only mutable policy fields so concurrent unlocked reads of immutable Config fields
+	// (e.g. Clock, AcquireWaitTimeout) never race with UpdatePolicy.
+	p.cfg.BaseSlots = next.BaseSlots
+	p.cfg.MaxSlots = next.MaxSlots
+	p.cfg.BaseIdleTTL = next.BaseIdleTTL
+	p.cfg.BurstIdleTTL = next.BurstIdleTTL
+	p.cfg.MinDwellTTL = next.MinDwellTTL
+	p.cfg.UnclaimedPrewarmTTL = next.UnclaimedPrewarmTTL
+	p.cfg.MaxRSSMB = next.MaxRSSMB
+	p.purgeOnEvict = nextPurge
+	p.freeOSMemOnIdle = nextFree
+
+	now := p.cfg.Clock.Now()
+	p.promoteBurstSlotsLocked(now)
+	if ttlChanged {
+		for id, s := range p.slots {
+			if s.inFlight > 0 || s.pendingUnload {
+				continue
+			}
+			if _, busy := p.unloading[id]; busy {
+				continue
+			}
+			rem := s.lastUsedAt.Add(p.slotIdleTTL(s)).Sub(now)
+			if rem < time.Millisecond {
+				rem = time.Millisecond
+			}
+			p.scheduleIdleTimerLocked(s, now, rem)
+		}
+	}
+	p.notifySlotAvailableLocked()
+	return p.policySnapshotLocked(), nil
+}
+
+func (p *Pool) shouldPurgeOnEvict() bool {
+	p.mu.Lock()
+	v := p.purgeOnEvict
+	p.mu.Unlock()
+	return v
+}
+
+func (p *Pool) purgeFlags() (freeOSMem bool, purgeOnEvict bool) {
+	p.mu.Lock()
+	freeOSMem = p.freeOSMemOnIdle
+	purgeOnEvict = p.purgeOnEvict
+	p.mu.Unlock()
+	return freeOSMem, purgeOnEvict
 }
 
 // Acquire ensures the VVM owning styleID is loaded, triggers cohort floor-touching
@@ -365,6 +567,7 @@ func (p *Pool) Acquire(ctx context.Context, styleID uint32) (*Lease, error) {
 			p.mu.Unlock()
 			return &Lease{
 				ModelID: rec.ModelID,
+				Hit:     directHit,
 				pool:    p,
 			}, nil
 		}
@@ -682,14 +885,16 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 
 		now := p.cfg.Clock.Now()
 		loadedCount := len(p.slots)
+		baseSlots := p.cfg.BaseSlots
+		maxSlots := p.cfg.MaxSlots
 		p.mu.Unlock()
 
 		needEviction := false
 		isBurst := false
 
-		if loadedCount < p.cfg.BaseSlots {
+		if loadedCount < baseSlots {
 			isBurst = false
-		} else if loadedCount < p.cfg.MaxSlots {
+		} else if loadedCount < maxSlots {
 			if p.rssAllowsBurst() {
 				isBurst = true
 			} else {
@@ -698,7 +903,7 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 			}
 		} else {
 			needEviction = true
-			isBurst = loadedCount > p.cfg.BaseSlots
+			isBurst = loadedCount > baseSlots
 		}
 
 		if needEviction {
@@ -707,7 +912,7 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 				return err
 			}
 			unloadErr := p.loader.UnloadVoiceModel(victimID)
-			if unloadErr == nil {
+			if unloadErr == nil && p.shouldPurgeOnEvict() {
 				// Avoid synchronous debug.FreeOSMemory() STW GC while holding loadMu during eviction.
 				_ = p.reclaimer.PurgeAllocator()
 			}
@@ -728,6 +933,7 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 			delete(p.unloading, victimID)
 			p.notifySlotAvailableLocked()
 			newCount := len(p.slots)
+			curBaseSlots := p.cfg.BaseSlots
 			p.mu.Unlock()
 
 			if unloadErr == nil {
@@ -736,7 +942,7 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 			if unloadErr != nil {
 				return fmt.Errorf("evict victim %s: %w", victimID.String(), unloadErr)
 			}
-			isBurst = newCount >= p.cfg.BaseSlots
+			isBurst = newCount >= curBaseSlots
 		}
 
 		loadedID, err := p.loader.LoadVoiceModel(filePath)
@@ -782,14 +988,17 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 }
 
 func (p *Pool) rssAllowsBurst() bool {
-	if p.cfg.MaxRSSMB < 0 {
+	p.mu.Lock()
+	maxRSS := p.cfg.MaxRSSMB
+	p.mu.Unlock()
+	if maxRSS < 0 {
 		return true
 	}
 	rss, err := p.reclaimer.CurrentRSSMB()
 	if err != nil || rss <= 0 {
 		return true
 	}
-	return rss <= float64(p.cfg.MaxRSSMB)
+	return rss <= float64(maxRSS)
 }
 
 func (p *Pool) selectVictimForUnloadLocked(mode loadMode, now time.Time) (core.ModelID, chan struct{}, error) {
@@ -894,8 +1103,9 @@ func (p *Pool) releaseLease(modelID core.ModelID) {
 		p.mu.Unlock()
 
 		err := p.loader.UnloadVoiceModel(modelID)
-		if err == nil {
-			_ = p.reclaimer.Purge()
+		if err == nil && p.shouldPurgeOnEvict() {
+			// Avoid synchronous debug.FreeOSMemory() STW GC on the lease release hot path.
+			_ = p.reclaimer.PurgeAllocator()
 		}
 
 		p.mu.Lock()
@@ -1140,18 +1350,22 @@ func (p *Pool) Status() StatusSnapshot {
 	})
 
 	return StatusSnapshot{
-		LoadedSlots:     len(slotStatuses),
-		BaseSlots:       p.cfg.BaseSlots,
-		MaxSlots:        p.cfg.MaxSlots,
-		MaxRSSMB:        p.cfg.MaxRSSMB,
-		RSSMB:           rss,
-		Hits:            p.hits,
-		Loads:           p.loads,
-		Reloads:         p.reloads,
-		Evictions:       p.evictions,
-		ExplicitUnloads: p.explicitUnloads,
-		SkippedPoolBusy: p.skippedPoolBusy,
-		Slots:           slotStatuses,
+		LoadedSlots:         len(slotStatuses),
+		BaseSlots:           p.cfg.BaseSlots,
+		MaxSlots:            p.cfg.MaxSlots,
+		BaseIdleTTLSeconds:  p.cfg.BaseIdleTTL.Seconds(),
+		BurstIdleTTLSeconds: p.cfg.BurstIdleTTL.Seconds(),
+		MaxRSSMB:            p.cfg.MaxRSSMB,
+		PurgeOnEvict:        p.purgeOnEvict,
+		FreeOSMemOnIdle:     p.freeOSMemOnIdle,
+		RSSMB:               rss,
+		Hits:                p.hits,
+		Loads:               p.loads,
+		Reloads:             p.reloads,
+		Evictions:           p.evictions,
+		ExplicitUnloads:     p.explicitUnloads,
+		SkippedPoolBusy:     p.skippedPoolBusy,
+		Slots:               slotStatuses,
 	}
 }
 
@@ -1382,7 +1596,12 @@ func (p *Pool) expireSlot(modelID core.ModelID, gen uint64) {
 
 	err := p.loader.UnloadVoiceModel(modelID)
 	if err == nil {
-		_ = p.reclaimer.Purge()
+		freeOSMem, purgeEvict := p.purgeFlags()
+		if freeOSMem {
+			_ = p.reclaimer.Purge()
+		} else if purgeEvict {
+			_ = p.reclaimer.PurgeAllocator()
+		}
 	}
 
 	p.mu.Lock()

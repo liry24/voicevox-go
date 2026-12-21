@@ -118,11 +118,17 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"style_ids":[3],"unclaimed":true}' | grep -q '"loaded"'
 
-          # 4. Surface B: /v1/tts (length_prefixed_opus & wav)
-          curl -fsS -X POST http://127.0.0.1:50021/v1/tts \
+          # 4. Surface B: /v1/tts (length_prefixed_opus & wav) + dynamic pool policy
+          curl -fsS -X PUT http://127.0.0.1:50021/v1/pool/policy \
+            -H 'Content-Type: application/json' \
+            -d '{"base_slots":1,"max_slots":2,"base_idle_ttl_seconds":60}' | jq -e '.base_slots == 1 and .max_slots == 2'
+
+          curl -fsS -D /tmp/tts.hdr -X POST http://127.0.0.1:50021/v1/tts \
             -H 'Content-Type: application/json' \
             -d '{"text":"こんにちは、ずんだもんなのだ。","style_id":3,"output_format":"length_prefixed_opus"}' \
             -o /tmp/out.lpopus
+          grep -qi '^x-vv-slot-hit:' /tmp/tts.hdr
+          grep -qi '^x-vv-audio-ms:' /tmp/tts.hdr
           test -s /tmp/out.lpopus
 
           curl -fsS -D /tmp/stream.hdr -X POST http://127.0.0.1:50021/v1/tts \
