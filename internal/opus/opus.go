@@ -19,8 +19,14 @@ const (
 	// FrameBytes is the byte length of one 20 ms 16-bit signed LE mono PCM frame (960 bytes).
 	FrameBytes = FrameSamples * 2
 
-	// DefaultBitrate is the default Opus target bitrate in bps.
-	DefaultBitrate = 48000
+	// DefaultBitrate is the default Opus target bitrate in bps (optimized for voice).
+	DefaultBitrate = 32000
+
+	// DefaultComplexity is the default libopus computational complexity (0..10).
+	DefaultComplexity = 5
+
+	// maxBatchFrames caps the number of 20 ms frames encoded per CGO call (2 seconds).
+	maxBatchFrames = 100
 
 	// MinBitrate is the minimum valid Opus bitrate in bps.
 	MinBitrate = 6000
@@ -55,11 +61,19 @@ type FrameEncoder interface {
 	Reset() error
 }
 
+// BatchPCMFrameEncoder is an optional FrameEncoder extension that encodes one or more
+// contiguous 20 ms 24 kHz 16-bit LE mono PCM frames in a single call (reducing CGO overhead).
+type BatchPCMFrameEncoder interface {
+	FrameEncoder
+	EncodePCMFramesAppend(dst []byte, pcm []byte) ([]byte, error)
+}
+
 // StreamEncoder feeds arbitrary-sized 24 kHz 16-bit LE mono PCM chunks into a FrameEncoder,
 // carrying over trailing sub-frame samples until Flush zero-pads the final 20 ms frame.
 type StreamEncoder struct {
 	enc      Encoder
 	frameEnc FrameEncoder
+	batchEnc BatchPCMFrameEncoder
 	carry    [FrameBytes]byte
 	carryLen int
 	samples  [FrameSamples]int16
@@ -71,6 +85,9 @@ func NewStreamEncoder(enc Encoder) *StreamEncoder {
 	se := &StreamEncoder{enc: enc}
 	if fe, ok := enc.(FrameEncoder); ok {
 		se.frameEnc = fe
+	}
+	if be, ok := enc.(BatchPCMFrameEncoder); ok {
+		se.batchEnc = be
 	}
 	return se
 }
@@ -106,12 +123,21 @@ func (se *StreamEncoder) WritePCM(pcm []byte, dst []byte) ([]byte, error) {
 		pcm = pcm[need:]
 	}
 
-	for len(pcm) >= FrameBytes {
-		dst, err = se.encodeFrameBytes(dst, pcm[:FrameBytes])
+	if len(pcm) >= FrameBytes && se.batchEnc != nil {
+		fullBytes := (len(pcm) / FrameBytes) * FrameBytes
+		dst, err = se.batchEnc.EncodePCMFramesAppend(dst, pcm[:fullBytes])
 		if err != nil {
 			return dst, err
 		}
-		pcm = pcm[FrameBytes:]
+		pcm = pcm[fullBytes:]
+	} else {
+		for len(pcm) >= FrameBytes {
+			dst, err = se.encodeFrameBytes(dst, pcm[:FrameBytes])
+			if err != nil {
+				return dst, err
+			}
+			pcm = pcm[FrameBytes:]
+		}
 	}
 
 	if len(pcm) > 0 {
