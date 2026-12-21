@@ -463,14 +463,17 @@ func TestPoolExplicitAndDeferredUnload(t *testing.T) {
 		t.Fatalf("expected 1 purge after immediate unload, got %d", reclaimer.purgeCalls.Load())
 	}
 
-	// Releasing l0 should automatically unload 0.vvm and purge.
+	// Releasing l0 should immediately unload 0.vvm using allocator-only purge (no STW GC).
 	l0.Release()
 	loaded0, _ := p.IsLoadedStyle(0)
 	if loaded0 {
 		t.Fatal("expected 0.vvm to be unloaded immediately on lease release")
 	}
-	if reclaimer.purgeCalls.Load() != 2 {
-		t.Fatalf("expected 2nd purge on deferred unload release, got %d", reclaimer.purgeCalls.Load())
+	if reclaimer.purgeCalls.Load() != 1 {
+		t.Fatalf("expected full purge count to remain 1 on deferred release, got %d", reclaimer.purgeCalls.Load())
+	}
+	if reclaimer.purgeAllocatorCalls.Load() != 1 {
+		t.Fatalf("expected 1 PurgeAllocator call on deferred release, got %d", reclaimer.purgeAllocatorCalls.Load())
 	}
 
 	// Re-acquiring style 0 should increment Reloads (not Loads).
@@ -988,4 +991,136 @@ func TestPoolEvictionUsesPurgeAllocatorNotFullPurge(t *testing.T) {
 	if got := reclaimer.purgeCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 full Purge call on UnloadAll, got %d", got)
 	}
+}
+
+func boolPtr(v bool) *bool                  { return &v }
+func intPtr(v int) *int                     { return &v }
+func durPtr(v time.Duration) *time.Duration { return &v }
+
+func TestPoolUpdatePolicyDynamicSlotsTTLsPurgeAndRace(t *testing.T) {
+	cat, idByPath := newTestCatalog(t, 4)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	reclaimer.rssMB.Store(100)
+	clk := newFakeClock()
+
+	cfg := DefaultConfig()
+	cfg.BaseSlots = 1
+	cfg.MaxSlots = 1
+	cfg.BaseIdleTTL = 60 * time.Second
+	cfg.BurstIdleTTL = 30 * time.Second
+	cfg.MinDwellTTL = 10 * time.Second
+	cfg.Clock = clk
+	p := New(cat, loader, reclaimer, cfg)
+	defer p.Close()
+
+	ctx := context.Background()
+
+	// 1. Lease.Hit is false on cold miss, true on warm hit.
+	l0, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l0.Hit {
+		t.Fatal("expected cold Acquire Lease.Hit=false")
+	}
+	l0Warm, err := p.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !l0Warm.Hit {
+		t.Fatal("expected warm Acquire Lease.Hit=true")
+	}
+	l0Warm.Release()
+
+	// 2. Increasing MaxSlots wakes a blocked Acquire waiter immediately.
+	woke := make(chan error, 1)
+	go func() {
+		l1, err := p.Acquire(ctx, 1)
+		if err == nil {
+			l1.Release()
+		}
+		woke <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	snap, err := p.UpdatePolicy(PolicyUpdate{
+		BaseSlots:       intPtr(2),
+		MaxSlots:        intPtr(3),
+		BaseIdleTTL:     durPtr(120 * time.Second),
+		PurgeOnEvict:    boolPtr(false),
+		FreeOSMemOnIdle: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("UpdatePolicy expand: %v", err)
+	}
+	if snap.BaseSlots != 2 || snap.MaxSlots != 3 || snap.PurgeOnEvict || snap.FreeOSMemOnIdle {
+		t.Fatalf("unexpected policy snapshot: %+v", snap)
+	}
+	select {
+	case err := <-woke:
+		if err != nil {
+			t.Fatalf("blocked waiter should succeed after UpdatePolicy expanded capacity: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked waiter did not wake after UpdatePolicy expanded capacity")
+	}
+	l0.Release()
+
+	// 3. TTL reschedule: style 0 and 1 stay alive past original 60s TTL (now 120s).
+	clk.Advance(70 * time.Second)
+	if loaded, _ := p.IsLoadedStyle(0); !loaded {
+		t.Fatal("expected style 0 alive after BaseIdleTTL extended to 120s")
+	}
+
+	// 4. FreeOSMemOnIdle=false & PurgeOnEvict=false suppress idle expiry purge.
+	clk.Advance(60 * time.Second) // t=130s -> both expire
+	if st := p.Status(); st.LoadedSlots != 0 {
+		t.Fatalf("expected 0 slots after 120s TTL, got %d", st.LoadedSlots)
+	}
+	if reclaimer.purgeCalls.Load() != 0 || reclaimer.purgeAllocatorCalls.Load() != 0 {
+		t.Fatalf("expected zero purges when flags disabled, got full=%d alloc=%d",
+			reclaimer.purgeCalls.Load(), reclaimer.purgeAllocatorCalls.Load())
+	}
+
+	// 5. Validation errors.
+	if _, err := p.UpdatePolicy(PolicyUpdate{BaseSlots: intPtr(4), MaxSlots: intPtr(2)}); !errors.Is(err, ErrInvalidPolicy) {
+		t.Fatalf("expected ErrInvalidPolicy for max<base, got %v", err)
+	}
+	if _, err := p.UpdatePolicy(PolicyUpdate{BaseIdleTTL: durPtr(-time.Second)}); !errors.Is(err, ErrInvalidPolicy) {
+		t.Fatalf("expected ErrInvalidPolicy for negative BaseIdleTTL, got %v", err)
+	}
+
+	// 6. MaxRSSMB=0 normalizes to -1 (disabled).
+	snap, err = p.UpdatePolicy(PolicyUpdate{MaxRSSMB: intPtr(0)})
+	if err != nil || snap.MaxRSSMB != -1 {
+		t.Fatalf("expected MaxRSSMB=0 normalized to -1, got %+v err=%v", snap, err)
+	}
+
+	// 7. Concurrent UpdatePolicy + Acquire race check.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			b := 1 + (i % 2)
+			m := b + (i % 2)
+			_, _ = p.UpdatePolicy(PolicyUpdate{
+				BaseSlots:       intPtr(b),
+				MaxSlots:        intPtr(m),
+				MaxRSSMB:        intPtr(500 + (i%3)*200),
+				PurgeOnEvict:    boolPtr(i%2 == 0),
+				FreeOSMemOnIdle: boolPtr(i%3 == 0),
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			l, err := p.Acquire(ctx, uint32(i%2))
+			if err == nil {
+				l.Release()
+			}
+		}
+	}()
+	wg.Wait()
 }

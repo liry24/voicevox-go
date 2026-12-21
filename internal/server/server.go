@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -157,6 +158,7 @@ func New(deps Deps) *Server {
 	mux.HandleFunc("POST /v1/prewarm", s.handleV1Prewarm)
 	mux.HandleFunc("POST /v1/unload", s.handleV1Unload)
 	mux.HandleFunc("GET /v1/status", s.handleV1Status)
+	mux.HandleFunc("PUT /v1/pool/policy", s.handleV1PoolPolicy)
 
 	s.handler = s.withMiddleware(mux)
 	return s
@@ -652,10 +654,17 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	styleID := *req.StyleID
+	loadStart := time.Now()
 	lease, err := s.pool.Acquire(r.Context(), styleID)
+	loadMs := time.Since(loadStart).Milliseconds()
 	if err != nil {
 		writePoolOrEngineError(w, r.Context(), err)
 		return
+	}
+	metrics := &ttsMetrics{
+		loadMs:  loadMs,
+		slotHit: lease.Hit,
+		modelID: lease.ModelID.String(),
 	}
 
 	useRenderPCM := format == "length_prefixed_opus" && s.catalog.StyleType(styleID) == "streaming_talk"
@@ -665,8 +674,10 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		qStart := time.Now()
 		queryJSON, err := s.engine.CreateAudioQuery(chunk, styleID)
 		if err != nil {
+			metrics.queryNs.Add(time.Since(qStart).Nanoseconds())
 			return err
 		}
 
@@ -687,6 +698,7 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 			PrePhonemeLength:  chunkPre,
 			PostPhonemeLength: chunkPost,
 		})
+		metrics.queryNs.Add(time.Since(qStart).Nanoseconds())
 		if err != nil {
 			return fmt.Errorf("patch audio_query: %w", err)
 		}
@@ -699,21 +711,26 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 			if len(pcm)%2 != 0 {
 				return wavDecodeError{msg: fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm))}
 			}
+			metrics.pcmBytes.Add(int64(len(pcm)))
 			return fn(pcm)
 		}
+		sStart := time.Now()
 		if useRenderPCM {
 			err = s.renderPCMWith(patched, styleID, validateAndCall)
 			if errors.Is(err, core.ErrStyleNotFound) {
 				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
 				err = s.synthesizePCMWith(patched, styleID, validateAndCall)
 			}
+			metrics.synthNs.Add(time.Since(sStart).Nanoseconds())
 			return err
 		}
-		return s.synthesizePCMWith(patched, styleID, validateAndCall)
+		err = s.synthesizePCMWith(patched, styleID, validateAndCall)
+		metrics.synthNs.Add(time.Since(sStart).Nanoseconds())
+		return err
 	}
 
 	if req.Stream && format == "length_prefixed_opus" {
-		s.handleV1TTSStream(w, r, lease, chunks, bitrate, synthChunkWith)
+		s.handleV1TTSStream(w, r, lease, chunks, bitrate, metrics, synthChunkWith)
 		return
 	}
 
@@ -736,6 +753,7 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		wavOut := EncodeWAV24kMono(combinedPCM)
+		metrics.writeHeaders(w.Header())
 		w.Header().Set("Content-Type", "audio/wav")
 		w.Header().Set("Content-Length", strconv.Itoa(len(wavOut)))
 		w.WriteHeader(http.StatusOK)
@@ -768,7 +786,9 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 				se = opus.NewStreamEncoder(enc)
 			}
 			var encErr error
+			oStart := time.Now()
 			opusStream, encErr = se.WritePCM(pcm, opusStream)
+			metrics.opusNs.Add(time.Since(oStart).Nanoseconds())
 			return encErr
 		})
 		if errPCM != nil {
@@ -784,17 +804,58 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if se != nil {
+		oStart := time.Now()
 		opusStream, err = se.Flush(opusStream)
+		metrics.opusNs.Add(time.Since(oStart).Nanoseconds())
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("encode opus stream: %v", err))
 			return
 		}
 	}
 
+	metrics.writeHeaders(w.Header())
 	w.Header().Set("Content-Type", "application/x-length-prefixed-opus")
 	w.Header().Set("Content-Length", strconv.Itoa(len(opusStream)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(opusStream)
+}
+
+type ttsMetrics struct {
+	loadMs   int64
+	slotHit  bool
+	modelID  string
+	queryNs  atomic.Int64
+	synthNs  atomic.Int64
+	opusNs   atomic.Int64
+	pcmBytes atomic.Int64
+}
+
+func (m *ttsMetrics) audioMs() int64 {
+	return (m.pcmBytes.Load() * 1000) / int64(core.NativeSamplingRate*2)
+}
+
+func (m *ttsMetrics) writeBaseHeaders(h http.Header) {
+	h.Set("X-VV-Load-Ms", strconv.FormatInt(m.loadMs, 10))
+	if m.slotHit {
+		h.Set("X-VV-Slot-Hit", "1")
+	} else {
+		h.Set("X-VV-Slot-Hit", "0")
+	}
+	if m.modelID != "" {
+		h.Set("X-VV-Model-Id", m.modelID)
+	}
+}
+
+func (m *ttsMetrics) writeTimingHeaders(h http.Header) {
+	h.Set("X-VV-Query-Ms", strconv.FormatInt(m.queryNs.Load()/int64(time.Millisecond), 10))
+	h.Set("X-VV-Synth-Ms", strconv.FormatInt(m.synthNs.Load()/int64(time.Millisecond), 10))
+	h.Set("X-VV-Opus-Ms", strconv.FormatInt(m.opusNs.Load()/int64(time.Millisecond), 10))
+	h.Set("X-VV-Audio-Ms", strconv.FormatInt(m.audioMs(), 10))
+}
+
+func (m *ttsMetrics) writeHeaders(h http.Header) {
+	m.writeBaseHeaders(h)
+	m.writeTimingHeaders(h)
 }
 
 const (
@@ -854,8 +915,10 @@ func (s *Server) handleV1TTSStream(
 	lease *pool.Lease,
 	chunks []string,
 	bitrate int,
+	metrics *ttsMetrics,
 	synthChunkWith func(ctx context.Context, i int, chunk string, fn func(pcm []byte) error) error,
 ) {
+	singleChunk := len(chunks) == 1
 	pipeCtx, pipeCancel := context.WithCancel(r.Context())
 	ch := make(chan ttsChunkResult, 1)
 	done := make(chan struct{})
@@ -913,7 +976,12 @@ func (s *Server) handleV1TTSStream(
 
 	se := opus.NewStreamEncoder(enc)
 	firstPCM := first.pcmBytes()
+	oStart := time.Now()
 	outBuf, err := se.WritePCM(firstPCM, make([]byte, 0, max(256, len(firstPCM)/8)))
+	if err == nil && singleChunk {
+		outBuf, err = se.Flush(outBuf)
+	}
+	metrics.opusNs.Add(time.Since(oStart).Nanoseconds())
 	putStreamPCMBuf(first.buf)
 	first.buf = nil
 	if err != nil {
@@ -922,6 +990,12 @@ func (s *Server) handleV1TTSStream(
 	}
 
 	flusher, _ := w.(http.Flusher)
+	metrics.writeBaseHeaders(w.Header())
+	if singleChunk {
+		metrics.writeTimingHeaders(w.Header())
+	} else {
+		w.Header().Add("Trailer", "X-VV-Query-Ms, X-VV-Synth-Ms, X-VV-Opus-Ms, X-VV-Audio-Ms")
+	}
 	w.Header().Set("Content-Type", "application/x-opus-le32")
 	w.WriteHeader(http.StatusOK)
 	if len(outBuf) > 0 {
@@ -947,7 +1021,9 @@ func (s *Server) handleV1TTSStream(
 			}
 			panic(http.ErrAbortHandler)
 		}
+		oStart = time.Now()
 		outBuf, err = se.WritePCM(res.pcmBytes(), outBuf[:0])
+		metrics.opusNs.Add(time.Since(oStart).Nanoseconds())
 		putStreamPCMBuf(res.buf)
 		if err != nil {
 			s.logger.Warn("streaming /v1/tts aborted after opus encode error", "error", err)
@@ -971,20 +1047,25 @@ func (s *Server) handleV1TTSStream(
 	if err := r.Context().Err(); err != nil {
 		return
 	}
-	outBuf, err = se.Flush(outBuf[:0])
-	if err != nil {
-		s.logger.Warn("streaming /v1/tts aborted after opus flush error", "error", err)
-		pipeCancel()
-		<-done
-		for rem := range ch {
-			putStreamPCMBuf(rem.buf)
+	if !singleChunk {
+		oStart = time.Now()
+		outBuf, err = se.Flush(outBuf[:0])
+		metrics.opusNs.Add(time.Since(oStart).Nanoseconds())
+		if err != nil {
+			s.logger.Warn("streaming /v1/tts aborted after opus flush error", "error", err)
+			pipeCancel()
+			<-done
+			for rem := range ch {
+				putStreamPCMBuf(rem.buf)
+			}
+			panic(http.ErrAbortHandler)
 		}
-		panic(http.ErrAbortHandler)
-	}
-	if len(outBuf) > 0 {
-		if _, err := w.Write(outBuf); err != nil {
-			return
+		if len(outBuf) > 0 {
+			if _, err := w.Write(outBuf); err != nil {
+				return
+			}
 		}
+		metrics.writeTimingHeaders(w.Header())
 	}
 	if flusher != nil {
 		flusher.Flush()
@@ -1138,6 +1219,90 @@ func (s *Server) handleV1Status(w http.ResponseWriter, _ *http.Request) {
 		CatalogSpeakers: s.catalog.SpeakerCount(),
 		StatusSnapshot:  s.pool.Status(),
 	})
+}
+
+type poolPolicyRequest struct {
+	BaseSlots                  *int     `json:"base_slots"`
+	MaxSlots                   *int     `json:"max_slots"`
+	BaseIdleTTLSeconds         *float64 `json:"base_idle_ttl_seconds"`
+	BurstIdleTTLSeconds        *float64 `json:"burst_idle_ttl_seconds"`
+	MinDwellTTLSeconds         *float64 `json:"min_dwell_ttl_seconds"`
+	UnclaimedPrewarmTTLSeconds *float64 `json:"unclaimed_prewarm_ttl_seconds"`
+	MaxRSSMB                   *int     `json:"max_rss_mb"`
+	PurgeOnEvict               *bool    `json:"purge_on_evict"`
+	FreeOSMemOnIdle            *bool    `json:"free_os_mem_on_idle"`
+}
+
+func parseOptionalSeconds(name string, ptr *float64, allowZero bool) (*time.Duration, error) {
+	if ptr == nil {
+		return nil, nil
+	}
+	v := *ptr
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, fmt.Errorf("%s must be finite", name)
+	}
+	if v < 0 || (!allowZero && v == 0) {
+		if allowZero {
+			return nil, fmt.Errorf("%s must be >= 0", name)
+		}
+		return nil, fmt.Errorf("%s must be > 0", name)
+	}
+	// Guard against int64 time.Duration overflow (~290 years).
+	if v > 365*24*3600 {
+		return nil, fmt.Errorf("%s exceeds maximum allowed duration", name)
+	}
+	d := time.Duration(v * float64(time.Second))
+	return &d, nil
+}
+
+func (s *Server) handleV1PoolPolicy(w http.ResponseWriter, r *http.Request) {
+	var req poolPolicyRequest
+	if err := decodeJSONBody(w, r, maxControlBodyBytes, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	baseTTL, err := parseOptionalSeconds("base_idle_ttl_seconds", req.BaseIdleTTLSeconds, false)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	burstTTL, err := parseOptionalSeconds("burst_idle_ttl_seconds", req.BurstIdleTTLSeconds, false)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	minDwellTTL, err := parseOptionalSeconds("min_dwell_ttl_seconds", req.MinDwellTTLSeconds, true)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	unclaimedTTL, err := parseOptionalSeconds("unclaimed_prewarm_ttl_seconds", req.UnclaimedPrewarmTTLSeconds, false)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	snap, err := s.pool.UpdatePolicy(pool.PolicyUpdate{
+		BaseSlots:           req.BaseSlots,
+		MaxSlots:            req.MaxSlots,
+		BaseIdleTTL:         baseTTL,
+		BurstIdleTTL:        burstTTL,
+		MinDwellTTL:         minDwellTTL,
+		UnclaimedPrewarmTTL: unclaimedTTL,
+		MaxRSSMB:            req.MaxRSSMB,
+		PurgeOnEvict:        req.PurgeOnEvict,
+		FreeOSMemOnIdle:     req.FreeOSMemOnIdle,
+	})
+	if err != nil {
+		if errors.Is(err, pool.ErrInvalidPolicy) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writePoolOrEngineError(w, r.Context(), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func parseRequiredStyleID(r *http.Request, name string) (uint32, error) {

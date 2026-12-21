@@ -1290,3 +1290,156 @@ func TestV1TTSDefaultBitrateIs32kbpsAndStreamPoolBounds(t *testing.T) {
 	}
 	putStreamPCMBuf(bp)
 }
+
+func TestV1PoolPolicyEndpoint(t *testing.T) {
+	tsAuth, _, _ := setupTestServer(t, "secret-token")
+	reqUnauth, _ := http.NewRequest(http.MethodPut, tsAuth.URL+"/v1/pool/policy", strings.NewReader(`{"base_slots":2,"max_slots":4}`))
+	reqUnauth.Header.Set("Content-Type", "application/json")
+	respUnauth, err := http.DefaultClient.Do(reqUnauth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without bearer token, got %d", respUnauth.StatusCode)
+	}
+
+	ts, _, _ := setupTestServer(t, "")
+	putPolicy := func(body string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/v1/pool/policy", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Valid full update.
+	resp := putPolicy(`{"base_slots":3,"max_slots":10,"base_idle_ttl_seconds":180,"burst_idle_ttl_seconds":90,"max_rss_mb":950,"purge_on_evict":false,"free_os_mem_on_idle":false}`)
+	var snap pool.PolicySnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || snap.BaseSlots != 3 || snap.MaxSlots != 10 || snap.BaseIdleTTLSeconds != 180 || snap.MaxRSSMB != 950 || snap.PurgeOnEvict || snap.FreeOSMemOnIdle {
+		t.Fatalf("unexpected policy response: status=%d snap=%+v", resp.StatusCode, snap)
+	}
+
+	// Partial update preserves unspecified fields.
+	resp2 := putPolicy(`{"max_slots":12}`)
+	var snap2 pool.PolicySnapshot
+	_ = json.NewDecoder(resp2.Body).Decode(&snap2)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || snap2.BaseSlots != 3 || snap2.MaxSlots != 12 || snap2.PurgeOnEvict {
+		t.Fatalf("partial update did not preserve fields: status=%d snap=%+v", resp2.StatusCode, snap2)
+	}
+
+	// Reflected in /v1/status.
+	stResp, err := http.Get(ts.URL + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st statusResponse
+	_ = json.NewDecoder(stResp.Body).Decode(&st)
+	stResp.Body.Close()
+	if st.BaseSlots != 3 || st.MaxSlots != 12 || st.BaseIdleTTLSeconds != 180 || st.BurstIdleTTLSeconds != 90 || st.PurgeOnEvict || st.FreeOSMemOnIdle {
+		t.Fatalf("status did not reflect updated policy: %+v", st)
+	}
+
+	// Invalid requests return 400.
+	for _, bad := range []string{
+		`{"base_slots":5,"max_slots":2}`,
+		`{"base_idle_ttl_seconds":0}`,
+		`{"burst_idle_ttl_seconds":-1}`,
+		`{"min_dwell_ttl_seconds":-1}`,
+		`not-json`,
+	} {
+		r := putPolicy(bad)
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for body %q, got %d", bad, r.StatusCode)
+		}
+	}
+}
+
+func TestV1TTSMetricsHeadersAndTrailers(t *testing.T) {
+	ts, _, _ := setupTestServer(t, "")
+
+	assertBaseAndTimingHeaders := func(t *testing.T, label string, h http.Header, wantHit string) {
+		t.Helper()
+		for _, k := range []string{"X-VV-Load-Ms", "X-VV-Query-Ms", "X-VV-Synth-Ms", "X-VV-Opus-Ms", "X-VV-Audio-Ms", "X-VV-Slot-Hit", "X-VV-Model-Id"} {
+			if h.Get(k) == "" {
+				t.Fatalf("%s: missing header %s (all=%v)", label, k, h)
+			}
+		}
+		if got := h.Get("X-VV-Slot-Hit"); got != wantHit {
+			t.Fatalf("%s: X-VV-Slot-Hit = %q, want %q", label, got, wantHit)
+		}
+	}
+
+	// 1. Cold miss non-streaming Opus.
+	resp1, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テストです。","style_id":3}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("cold opus status = %d", resp1.StatusCode)
+	}
+	assertBaseAndTimingHeaders(t, "cold-opus", resp1.Header, "0")
+	// emitStubPCM() produces 1000 bytes at 24kHz mono 16-bit (48000 B/s) -> 20 ms.
+	if got := resp1.Header.Get("X-VV-Audio-Ms"); got != "20" {
+		t.Fatalf("cold-opus X-VV-Audio-Ms = %q, want 20", got)
+	}
+
+	// 2. Warm hit non-streaming WAV.
+	resp2, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テストです。","style_id":3,"output_format":"wav"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("warm wav status = %d", resp2.StatusCode)
+	}
+	assertBaseAndTimingHeaders(t, "warm-wav", resp2.Header, "1")
+
+	// 3. Single-chunk streaming sets all headers upfront.
+	resp3, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"短い文。","style_id":3,"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("single-chunk stream status = %d", resp3.StatusCode)
+	}
+	assertBaseAndTimingHeaders(t, "stream-single", resp3.Header, "1")
+
+	// 4. Multi-chunk streaming (MaxChunkRunes=20) sets base headers upfront and timing values in HTTP trailers.
+	resp4, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"これはテスト文です。二番目の文も続けます。","style_id":3,"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp4.Body)
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusOK {
+		t.Fatalf("multi-chunk stream status = %d", resp4.StatusCode)
+	}
+	for _, k := range []string{"X-VV-Load-Ms", "X-VV-Slot-Hit", "X-VV-Model-Id"} {
+		if resp4.Header.Get(k) == "" {
+			t.Fatalf("stream-multi: missing response header %s", k)
+		}
+	}
+	for _, k := range []string{"X-VV-Query-Ms", "X-VV-Synth-Ms", "X-VV-Opus-Ms", "X-VV-Audio-Ms"} {
+		if resp4.Trailer.Get(k) == "" {
+			t.Fatalf("stream-multi: missing trailer %s (trailers=%v)", k, resp4.Trailer)
+		}
+	}
+	if got := resp4.Trailer.Get("X-VV-Audio-Ms"); got != "41" {
+		t.Fatalf("stream-multi X-VV-Audio-Ms trailer = %q, want 41", got)
+	}
+}
