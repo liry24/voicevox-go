@@ -99,6 +99,7 @@ import "C"
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -106,6 +107,12 @@ import (
 )
 
 const opusSignalVoice = int(C.OPUS_SIGNAL_VOICE)
+
+var errEncoderClosed = errors.New("opus encoder is closed")
+
+func opusErr(op string, rc C.int) error {
+	return fmt.Errorf("%s: %s", op, C.GoString(C.opus_strerror(rc)))
+}
 
 type cgoEncoder struct {
 	mu  sync.Mutex
@@ -133,22 +140,26 @@ func NewEncoder(bitrate int) (Encoder, error) {
 		&errCode,
 	)
 	if enc == nil || errCode != C.OPUS_OK {
-		return nil, fmt.Errorf("opus_encoder_create: %s", C.GoString(C.opus_strerror(errCode)))
+		return nil, opusErr("opus_encoder_create", errCode)
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			C.opus_encoder_destroy(enc)
+		}
+	}()
 
 	if rc := C.vv_opus_set_bitrate(enc, C.opus_int32(br)); rc != C.OPUS_OK {
-		C.opus_encoder_destroy(enc)
-		return nil, fmt.Errorf("opus OPUS_SET_BITRATE(%d): %s", br, C.GoString(C.opus_strerror(rc)))
+		return nil, opusErr(fmt.Sprintf("opus OPUS_SET_BITRATE(%d)", br), rc)
 	}
 	if rc := C.vv_opus_set_complexity(enc, C.opus_int32(DefaultComplexity)); rc != C.OPUS_OK {
-		C.opus_encoder_destroy(enc)
-		return nil, fmt.Errorf("opus OPUS_SET_COMPLEXITY(%d): %s", DefaultComplexity, C.GoString(C.opus_strerror(rc)))
+		return nil, opusErr(fmt.Sprintf("opus OPUS_SET_COMPLEXITY(%d)", DefaultComplexity), rc)
 	}
 	if rc := C.vv_opus_set_signal_voice(enc); rc != C.OPUS_OK {
-		C.opus_encoder_destroy(enc)
-		return nil, fmt.Errorf("opus OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE): %s", C.GoString(C.opus_strerror(rc)))
+		return nil, opusErr("opus OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE)", rc)
 	}
 
+	ok = true
 	return &cgoEncoder{enc: enc}, nil
 }
 
@@ -196,7 +207,7 @@ func (e *cgoEncoder) encodeBatchLocked(dst []byte, pcm []byte, padFinal bool) ([
 		runtime.KeepAlive(pcm)
 		runtime.KeepAlive(dst)
 		if rc != C.OPUS_OK {
-			return dst, fmt.Errorf("opus_encode: %s", C.GoString(C.opus_strerror(rc)))
+			return dst, opusErr("opus_encode", rc)
 		}
 		if frames == 0 {
 			return dst, fmt.Errorf("opus_encode: batch produced zero frames")
@@ -219,7 +230,7 @@ func (e *cgoEncoder) EncodePCMToLengthPrefixed(pcm []byte) ([]byte, error) {
 	defer e.mu.Unlock()
 
 	if e.enc == nil {
-		return nil, fmt.Errorf("opus encoder is closed")
+		return nil, errEncoderClosed
 	}
 
 	numFrames := (len(pcm) + FrameBytes - 1) / FrameBytes
@@ -242,7 +253,7 @@ func (e *cgoEncoder) EncodePCMFramesAppend(dst []byte, pcm []byte) ([]byte, erro
 	defer e.mu.Unlock()
 
 	if e.enc == nil {
-		return dst, fmt.Errorf("opus encoder is closed")
+		return dst, errEncoderClosed
 	}
 	return e.encodeBatchLocked(dst, pcm, false)
 }
@@ -256,7 +267,7 @@ func (e *cgoEncoder) EncodeFrameAppend(dst []byte, samples []int16) ([]byte, err
 	defer e.mu.Unlock()
 
 	if e.enc == nil {
-		return dst, fmt.Errorf("opus encoder is closed")
+		return dst, errEncoderClosed
 	}
 
 	var packetBuf [MaxPacketBytes]byte
@@ -268,7 +279,7 @@ func (e *cgoEncoder) EncodeFrameAppend(dst []byte, samples []int16) ([]byte, err
 		C.opus_int32(MaxPacketBytes),
 	)
 	if n < 0 {
-		return dst, fmt.Errorf("opus_encode: %s", C.GoString(C.opus_strerror(n)))
+		return dst, opusErr("opus_encode", C.int(n))
 	}
 
 	var lenBuf [4]byte
@@ -282,38 +293,37 @@ func (e *cgoEncoder) Reset() error {
 	defer e.mu.Unlock()
 
 	if e.enc == nil {
-		return fmt.Errorf("opus encoder is closed")
+		return errEncoderClosed
 	}
 	if rc := C.vv_opus_reset_state(e.enc); rc != C.OPUS_OK {
-		return fmt.Errorf("opus OPUS_RESET_STATE: %s", C.GoString(C.opus_strerror(rc)))
+		return opusErr("opus OPUS_RESET_STATE", rc)
 	}
 	return nil
 }
 
-func (e *cgoEncoder) complexity() (int, error) {
+func (e *cgoEncoder) getCtl(op string, fn func(*C.OpusEncoder, *C.opus_int32) C.int) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.enc == nil {
-		return 0, fmt.Errorf("opus encoder is closed")
+		return 0, errEncoderClosed
 	}
 	var val C.opus_int32
-	if rc := C.vv_opus_get_complexity(e.enc, &val); rc != C.OPUS_OK {
-		return 0, fmt.Errorf("opus OPUS_GET_COMPLEXITY: %s", C.GoString(C.opus_strerror(rc)))
+	if rc := fn(e.enc, &val); rc != C.OPUS_OK {
+		return 0, opusErr(op, rc)
 	}
 	return int(val), nil
 }
 
+func (e *cgoEncoder) complexity() (int, error) {
+	return e.getCtl("opus OPUS_GET_COMPLEXITY", func(enc *C.OpusEncoder, out *C.opus_int32) C.int {
+		return C.vv_opus_get_complexity(enc, out)
+	})
+}
+
 func (e *cgoEncoder) signal() (int, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.enc == nil {
-		return 0, fmt.Errorf("opus encoder is closed")
-	}
-	var val C.opus_int32
-	if rc := C.vv_opus_get_signal(e.enc, &val); rc != C.OPUS_OK {
-		return 0, fmt.Errorf("opus OPUS_GET_SIGNAL: %s", C.GoString(C.opus_strerror(rc)))
-	}
-	return int(val), nil
+	return e.getCtl("opus OPUS_GET_SIGNAL", func(enc *C.OpusEncoder, out *C.opus_int32) C.int {
+		return C.vv_opus_get_signal(enc, out)
+	})
 }
 
 func (e *cgoEncoder) Close() error {

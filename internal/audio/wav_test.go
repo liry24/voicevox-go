@@ -1,4 +1,4 @@
-package server
+package audio
 
 import (
 	"bytes"
@@ -21,7 +21,7 @@ func TestWAVRoundTripAndExtraChunk(t *testing.T) {
 		t.Fatalf("pcm = %x, want %x", gotPCM, pcm)
 	}
 	// Verify zero-copy subslice aliasing the original WAV buffer.
-	if &gotPCM[0] != &wav[44] {
+	if &gotPCM[0] != &wav[WAVHeaderSize] {
 		t.Fatal("expected ExtractPCMFromWAV to return zero-copy subslice referencing wav buffer")
 	}
 
@@ -51,5 +51,14 @@ func TestExtractPCMFromWAVErrors(t *testing.T) {
 	}
 	if _, _, _, _, err := ExtractPCMFromWAV([]byte("RIFF\x04\x00\x00\x00WAVE")); err == nil {
 		t.Fatal("expected error for missing chunks")
+	}
+}
+
+func TestWAV24kMonoHeaderMatchesEncode(t *testing.T) {
+	pcm := []byte{1, 2, 3, 4}
+	hdr := WAV24kMonoHeader(uint32(len(pcm)))
+	full := EncodeWAV24kMono(pcm)
+	if !bytes.Equal(hdr[:], full[:WAVHeaderSize]) {
+		t.Fatalf("header mismatch: %x != %x", hdr, full[:WAVHeaderSize])
 	}
 }

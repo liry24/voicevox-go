@@ -8,6 +8,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/liry24/voicevox-go/internal/version"
 )
 
 const (
@@ -16,6 +18,15 @@ const (
 
 	// NativeStereo is false because native synthesis outputs mono PCM.
 	NativeStereo = false
+
+	// DefaultOnnxRuntimePath is the default shared library path for voicevox_onnxruntime.
+	DefaultOnnxRuntimePath = "/usr/local/lib/libvoicevox_onnxruntime.so." + version.OnnxRuntimeVersion
+
+	// DefaultOpenJtalkDicDir is the default Open JTalk UTF-8 dictionary directory.
+	DefaultOpenJtalkDicDir = "/usr/local/share/open_jtalk_dic_utf_8-" + version.OpenJtalkDicVersion
+
+	// DefaultCPUNumThreads is the default CPU thread count for inference.
+	DefaultCPUNumThreads = 2
 )
 
 // voicevox_core result codes referenced by Go error mapping.
@@ -138,34 +149,25 @@ func ApplyAudioQueryOverrides(queryJSON []byte, overrides AudioQueryOverrides) (
 		return nil, errors.New("audio_query JSON must be an object")
 	}
 
-	setFloat := func(key string, val *float64) error {
-		if val == nil {
-			return nil
+	floatOverrides := []struct {
+		key string
+		val *float64
+	}{
+		{"speedScale", overrides.SpeedScale},
+		{"pitchScale", overrides.PitchScale},
+		{"intonationScale", overrides.IntonationScale},
+		{"volumeScale", overrides.VolumeScale},
+		{"prePhonemeLength", overrides.PrePhonemeLength},
+		{"postPhonemeLength", overrides.PostPhonemeLength},
+	}
+	for _, fo := range floatOverrides {
+		if fo.val == nil {
+			continue
 		}
-		if math.IsNaN(*val) || math.IsInf(*val, 0) {
-			return fmt.Errorf("invalid %s: must be finite", key)
+		if math.IsNaN(*fo.val) || math.IsInf(*fo.val, 0) {
+			return nil, fmt.Errorf("invalid %s: must be finite", fo.key)
 		}
-		fields[key] = json.RawMessage(strconv.AppendFloat(make([]byte, 0, 24), *val, 'g', -1, 64))
-		return nil
-	}
-
-	if err := setFloat("speedScale", overrides.SpeedScale); err != nil {
-		return nil, err
-	}
-	if err := setFloat("pitchScale", overrides.PitchScale); err != nil {
-		return nil, err
-	}
-	if err := setFloat("intonationScale", overrides.IntonationScale); err != nil {
-		return nil, err
-	}
-	if err := setFloat("volumeScale", overrides.VolumeScale); err != nil {
-		return nil, err
-	}
-	if err := setFloat("prePhonemeLength", overrides.PrePhonemeLength); err != nil {
-		return nil, err
-	}
-	if err := setFloat("postPhonemeLength", overrides.PostPhonemeLength); err != nil {
-		return nil, err
+		fields[fo.key] = json.RawMessage(strconv.AppendFloat(make([]byte, 0, 24), *fo.val, 'g', -1, 64))
 	}
 
 	fields["outputSamplingRate"] = json.RawMessage(`24000`)

@@ -2,6 +2,7 @@ package mem
 
 import (
 	"fmt"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
@@ -41,6 +42,18 @@ func (DefaultReclaimer) CurrentRSSMB() (float64, error) {
 // Allocator reports the active native memory allocator name.
 func (DefaultReclaimer) Allocator() string {
 	return Allocator()
+}
+
+// PurgeAll purges native allocator arenas and prompts the Go runtime to return unused heap spans to the OS.
+func PurgeAll() error {
+	err := PurgeAllocator()
+	debug.FreeOSMemory()
+	return err
+}
+
+// Purge synchronously purges native allocator arenas and Go runtime heap spans.
+func Purge() error {
+	return PurgeAll()
 }
 
 // parseStatmRSSBytes parses the second field (resident pages) of Linux /proc/self/statm.

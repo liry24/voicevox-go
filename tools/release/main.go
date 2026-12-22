@@ -13,7 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -541,10 +541,9 @@ func latestSemVerTag() (string, error) {
 	if len(list) == 0 {
 		return "", nil
 	}
-	sort.Slice(list, func(i, j int) bool {
-		return CompareSemVer(list[i].ver, list[j].ver) > 0
-	})
-	return list[0].name, nil
+	return slices.MaxFunc(list, func(a, b tagged) int {
+		return CompareSemVer(a.ver, b.ver)
+	}).name, nil
 }
 
 func commitsSince(tag string) ([]Commit, error) {
@@ -626,11 +625,4 @@ func gitOutput(args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-func shortSHA(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
-	}
-	return sha
 }

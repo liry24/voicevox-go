@@ -1,13 +1,14 @@
 package catalog
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -89,21 +90,10 @@ type catalogSourceItem struct {
 
 // ScanDir scans all .vvm files in dir using inspector and builds an immutable Catalog.
 func ScanDir(dir string, inspector Inspector) (*Catalog, error) {
-	entries, err := os.ReadDir(dir)
+	fileNames, _, err := listLocalVVMFiles(dir)
 	if err != nil {
-		return nil, fmt.Errorf("read models directory %q: %w", dir, err)
+		return nil, err
 	}
-
-	var fileNames []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if strings.EqualFold(filepath.Ext(entry.Name()), ".vvm") {
-			fileNames = append(fileNames, entry.Name())
-		}
-	}
-	sortVVMNames(fileNames)
 
 	items := make([]catalogSourceItem, 0, len(fileNames))
 	for _, name := range fileNames {
@@ -138,25 +128,12 @@ func Build(opts BuildOptions) (*Catalog, error) {
 	localFiles := make(map[string]struct{})
 
 	if opts.ModelsDir != "" {
-		entries, err := os.ReadDir(opts.ModelsDir)
+		fileNames, entryByName, err := listLocalVVMFiles(opts.ModelsDir)
 		if err != nil {
 			if !(errors.Is(err, os.ErrNotExist) && tier != TierNone) {
-				return nil, fmt.Errorf("read models directory %q: %w", opts.ModelsDir, err)
+				return nil, err
 			}
 		} else {
-			var fileNames []string
-			entryByName := make(map[string]os.DirEntry, len(entries))
-			for _, entry := range entries {
-				if entry.IsDir() {
-					continue
-				}
-				if strings.EqualFold(filepath.Ext(entry.Name()), ".vvm") {
-					fileNames = append(fileNames, entry.Name())
-					entryByName[entry.Name()] = entry
-				}
-			}
-			sortVVMNames(fileNames)
-
 			for _, name := range fileNames {
 				fullPath := filepath.Join(opts.ModelsDir, name)
 				localFiles[name] = struct{}{}
@@ -172,22 +149,11 @@ func Build(opts BuildOptions) (*Catalog, error) {
 							)
 						}
 					}
-					modelID, err := core.ParseModelID(me.ModelID)
+					item, err := manifestSourceItem(me, fullPath, true)
 					if err != nil {
-						return nil, fmt.Errorf("parse manifest model_id for %s: %w", name, err)
+						return nil, err
 					}
-					items = append(items, catalogSourceItem{
-						record: VVMRecord{
-							ModelID:           modelID,
-							FilePath:          fullPath,
-							FileName:          name,
-							SHA256:            strings.ToLower(me.SHA256),
-							SizeBytes:         me.SizeBytes,
-							CommercialAllowed: me.CommercialAllowed,
-							LocalPinned:       true,
-						},
-						speakers: me.Speakers,
-					})
+					items = append(items, item)
 					continue
 				}
 
@@ -208,29 +174,57 @@ func Build(opts BuildOptions) (*Catalog, error) {
 			if _, exists := localFiles[me.FileName]; exists {
 				continue
 			}
-			modelID, err := core.ParseModelID(me.ModelID)
+			item, err := manifestSourceItem(me, "", false)
 			if err != nil {
-				return nil, fmt.Errorf("parse manifest model_id for %s: %w", me.FileName, err)
+				return nil, err
 			}
-			items = append(items, catalogSourceItem{
-				record: VVMRecord{
-					ModelID:           modelID,
-					FilePath:          "",
-					FileName:          me.FileName,
-					SHA256:            strings.ToLower(me.SHA256),
-					SizeBytes:         me.SizeBytes,
-					CommercialAllowed: me.CommercialAllowed,
-					LocalPinned:       false,
-				},
-				speakers: me.Speakers,
-			})
+			items = append(items, item)
 		}
 	}
 
-	sort.Slice(items, func(i, j int) bool {
-		return vvmNameLess(items[i].record.FileName, items[j].record.FileName)
+	slices.SortFunc(items, func(a, b catalogSourceItem) int {
+		return cmpVVMName(a.record.FileName, b.record.FileName)
 	})
 	return buildCatalog(items), nil
+}
+
+func listLocalVVMFiles(dir string) ([]string, map[string]os.DirEntry, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read models directory %q: %w", dir, err)
+	}
+	var fileNames []string
+	entryByName := make(map[string]os.DirEntry, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.EqualFold(filepath.Ext(entry.Name()), ".vvm") {
+			fileNames = append(fileNames, entry.Name())
+			entryByName[entry.Name()] = entry
+		}
+	}
+	slices.SortFunc(fileNames, cmpVVMName)
+	return fileNames, entryByName, nil
+}
+
+func manifestSourceItem(me ManifestEntry, fullPath string, localPinned bool) (catalogSourceItem, error) {
+	modelID, err := core.ParseModelID(me.ModelID)
+	if err != nil {
+		return catalogSourceItem{}, fmt.Errorf("parse manifest model_id for %s: %w", me.FileName, err)
+	}
+	return catalogSourceItem{
+		record: VVMRecord{
+			ModelID:           modelID,
+			FilePath:          fullPath,
+			FileName:          me.FileName,
+			SHA256:            strings.ToLower(me.SHA256),
+			SizeBytes:         me.SizeBytes,
+			CommercialAllowed: me.CommercialAllowed,
+			LocalPinned:       localPinned,
+		},
+		speakers: me.Speakers,
+	}, nil
 }
 
 func inspectLocalVVM(fullPath, name string, inspector Inspector) (catalogSourceItem, error) {
@@ -327,13 +321,13 @@ func buildCatalog(items []catalogSourceItem) *Catalog {
 	speakers := make([]Speaker, 0, len(speakerOrder))
 	for _, uuid := range speakerOrder {
 		sp := mergedSpeakers[uuid]
-		sort.SliceStable(sp.Styles, func(i, j int) bool {
-			return orderLess(sp.Styles[i].order, sp.Styles[j].order)
+		slices.SortStableFunc(sp.Styles, func(a, b Style) int {
+			return cmpOrder(a.order, b.order)
 		})
 		speakers = append(speakers, *sp)
 	}
-	sort.SliceStable(speakers, func(i, j int) bool {
-		return orderLess(speakers[i].order, speakers[j].order)
+	slices.SortStableFunc(speakers, func(a, b Speaker) int {
+		return cmpOrder(a.order, b.order)
 	})
 
 	cat.speakers = speakers
@@ -347,9 +341,7 @@ func buildCatalog(items []catalogSourceItem) *Catalog {
 func (c *Catalog) Speakers() []Speaker {
 	out := make([]Speaker, len(c.speakers))
 	for i, sp := range c.speakers {
-		styles := make([]Style, len(sp.Styles))
-		copy(styles, sp.Styles)
-		sp.Styles = styles
+		sp.Styles = slices.Clone(sp.Styles)
 		out[i] = sp
 	}
 	return out
@@ -361,9 +353,7 @@ func (c *Catalog) SpeakerByUUID(uuid string) (Speaker, bool) {
 	if !ok {
 		return Speaker{}, false
 	}
-	styles := make([]Style, len(sp.Styles))
-	copy(styles, sp.Styles)
-	sp.Styles = styles
+	sp.Styles = slices.Clone(sp.Styles)
 	return sp, true
 }
 
@@ -386,9 +376,7 @@ func (c *Catalog) LookupModel(id core.ModelID) (VVMRecord, bool) {
 
 // VVMs returns all scanned VVM records.
 func (c *Catalog) VVMs() []VVMRecord {
-	out := make([]VVMRecord, len(c.vvms))
-	copy(out, c.vvms)
-	return out
+	return slices.Clone(c.vvms)
 }
 
 // SpeakerCount returns the number of unique talk speakers in the catalog.
@@ -405,38 +393,32 @@ func isTalkStyleType(styleType string) bool {
 	return styleType == "talk" || styleType == "streaming_talk"
 }
 
-func orderLess(a, b *uint32) bool {
+func cmpOrder(a, b *uint32) int {
 	if a == nil && b == nil {
-		return false
+		return 0
 	}
 	if a == nil {
-		return false
+		return 1
 	}
 	if b == nil {
-		return true
+		return -1
 	}
-	return *a < *b
+	return cmp.Compare(*a, *b)
 }
 
-func sortVVMNames(names []string) {
-	sort.Slice(names, func(i, j int) bool {
-		return vvmNameLess(names[i], names[j])
-	})
-}
-
-func vvmNameLess(a, b string) bool {
+func cmpVVMName(a, b string) int {
 	sa := strings.TrimSuffix(a, filepath.Ext(a))
 	sb := strings.TrimSuffix(b, filepath.Ext(b))
 	na, erra := strconv.Atoi(sa)
 	nb, errb := strconv.Atoi(sb)
 	if erra == nil && errb == nil && na != nb {
-		return na < nb
+		return cmp.Compare(na, nb)
 	}
 	if erra == nil && errb != nil {
-		return true
+		return -1
 	}
 	if erra != nil && errb == nil {
-		return false
+		return 1
 	}
-	return a < b
+	return cmp.Compare(a, b)
 }

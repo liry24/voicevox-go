@@ -48,13 +48,6 @@ import (
 	"runtime"
 	"sync"
 	"unsafe"
-
-	"github.com/liry24/voicevox-go/internal/mem"
-)
-
-const (
-	defaultOnnxRuntimePath = "/usr/local/lib/libvoicevox_onnxruntime.so.1.23.2"
-	defaultCPUNumThreads   = 2
 )
 
 // Synthesizer wraps voicevox_core's VoicevoxSynthesizer with an RWMutex guarding
@@ -76,11 +69,15 @@ var (
 func NewSynthesizer(cfg Config) (*Synthesizer, error) {
 	ortPath := cfg.OnnxRuntimePath
 	if ortPath == "" {
-		ortPath = defaultOnnxRuntimePath
+		ortPath = DefaultOnnxRuntimePath
+	}
+	dicDir := cfg.OpenJtalkDicDir
+	if dicDir == "" {
+		dicDir = DefaultOpenJtalkDicDir
 	}
 	threads := cfg.CPUNumThreads
 	if threads == 0 {
-		threads = defaultCPUNumThreads
+		threads = DefaultCPUNumThreads
 	}
 
 	cOrtPath := C.CString(ortPath)
@@ -94,12 +91,12 @@ func NewSynthesizer(cfg Config) (*Synthesizer, error) {
 		return nil, fmt.Errorf("load onnxruntime (%s): %w", ortPath, resultError(rc))
 	}
 
-	cDicDir := C.CString(cfg.OpenJtalkDicDir)
+	cDicDir := C.CString(dicDir)
 	defer C.free(unsafe.Pointer(cDicDir))
 
 	var ojt *C.struct_OpenJtalkRc
 	if rc := C.voicevox_open_jtalk_rc_new(cDicDir, &ojt); rc != C.VOICEVOX_RESULT_OK {
-		return nil, fmt.Errorf("load open_jtalk dict (%s): %w", cfg.OpenJtalkDicDir, resultError(rc))
+		return nil, fmt.Errorf("load open_jtalk dict (%s): %w", dicDir, resultError(rc))
 	}
 
 	initOpts := C.voicevox_make_default_initialize_options()
@@ -148,8 +145,8 @@ func (s *Synthesizer) Version() string {
 }
 
 // LoadVoiceModel loads a .vvm file into the synthesizer under a shared read lock
-// (voicevox_core builds ONNX sessions outside its internal mutex and synchronizes map insertion),
-// immediately closes its file handle, and drops its OS page cache.
+// (voicevox_core builds ONNX sessions outside its internal mutex and synchronizes map insertion)
+// and immediately closes its file handle.
 func (s *Synthesizer) LoadVoiceModel(path string) (ModelID, error) {
 	var id ModelID
 	cPath := C.CString(path)
@@ -178,10 +175,9 @@ func (s *Synthesizer) LoadVoiceModel(path string) (ModelID, error) {
 	rc := C.voicevox_synthesizer_load_voice_model(s.synth, model, opts)
 	s.synthMu.RUnlock()
 
-	// Close the .vvm FD immediately after loading weights, then drop page cache.
+	// Close the .vvm FD immediately after loading weights.
 	C.voicevox_voice_model_file_delete(model)
 	model = nil
-	_ = mem.DropPageCache(path)
 
 	if rc != C.VOICEVOX_RESULT_OK {
 		return id, fmt.Errorf("load vvm %s: %w", path, resultError(rc))
@@ -244,19 +240,9 @@ func (s *Synthesizer) CreateAudioQuery(text string, styleID uint32) ([]byte, err
 
 // Synthesis synthesizes WAV bytes from an AudioQuery JSON payload.
 func (s *Synthesizer) Synthesis(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool) ([]byte, error) {
-	var out []byte
-	err := s.SynthesisWith(audioQueryJSON, styleID, enableInterrogativeUpspeak, func(wav []byte) error {
-		if len(wav) == 0 {
-			out = []byte{}
-			return nil
-		}
-		out = bytes.Clone(wav)
-		return nil
+	return cloneFromWith(func(fn func([]byte) error) error {
+		return s.SynthesisWith(audioQueryJSON, styleID, enableInterrogativeUpspeak, fn)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // SynthesisWith synthesizes WAV bytes from an AudioQuery JSON payload and lends the native buffer
@@ -292,9 +278,8 @@ func (s *Synthesizer) TTS(text string, styleID uint32, enableInterrogativeUpspea
 	defer C.free(unsafe.Pointer(cText))
 
 	s.synthMu.RLock()
-	defer s.synthMu.RUnlock()
-
 	if s.closed {
+		s.synthMu.RUnlock()
 		return nil, ErrClosed
 	}
 
@@ -303,27 +288,22 @@ func (s *Synthesizer) TTS(text string, styleID uint32, enableInterrogativeUpspea
 
 	var outLen C.uintptr_t
 	var outWav *C.uint8_t
-	if rc := C.voicevox_synthesizer_tts(s.synth, cText, C.VoicevoxStyleId(styleID), opts, &outLen, &outWav); rc != C.VOICEVOX_RESULT_OK {
+	rc := C.voicevox_synthesizer_tts(s.synth, cText, C.VoicevoxStyleId(styleID), opts, &outLen, &outWav)
+	s.synthMu.RUnlock()
+
+	if rc != C.VOICEVOX_RESULT_OK {
 		return nil, resultError(rc)
 	}
-	return copyAndFreeVoicevoxBytes(outWav, outLen), nil
+	return cloneFromWith(func(fn func([]byte) error) error {
+		return borrowAndFreeVoicevoxBytes(outWav, outLen, fn)
+	})
 }
 
 // RenderPCM computes intermediate audio features and renders raw 24 kHz 16-bit LE mono PCM.
 func (s *Synthesizer) RenderPCM(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool) ([]byte, error) {
-	var out []byte
-	err := s.RenderPCMWith(audioQueryJSON, styleID, enableInterrogativeUpspeak, func(pcm []byte) error {
-		if len(pcm) == 0 {
-			out = []byte{}
-			return nil
-		}
-		out = bytes.Clone(pcm)
-		return nil
+	return cloneFromWith(func(fn func([]byte) error) error {
+		return s.RenderPCMWith(audioQueryJSON, styleID, enableInterrogativeUpspeak, fn)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // RenderPCMWith computes intermediate audio features and lends raw 24 kHz 16-bit LE mono PCM
@@ -390,6 +370,22 @@ func nulTerminatedBytes(b []byte) []byte {
 	return buf
 }
 
+func cloneFromWith(borrow func(func([]byte) error) error) ([]byte, error) {
+	var out []byte
+	err := borrow(func(b []byte) error {
+		if len(b) == 0 {
+			out = []byte{}
+			return nil
+		}
+		out = bytes.Clone(b)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func borrowAndFreeVoicevoxBytes(ptr *C.uint8_t, length C.uintptr_t, fn func([]byte) error) error {
 	if C.vv_is_empty_bytes(ptr) {
 		return fn(nil)
@@ -399,17 +395,6 @@ func borrowAndFreeVoicevoxBytes(ptr *C.uint8_t, length C.uintptr_t, fn func([]by
 		return fn(nil)
 	}
 	return fn(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(length)))
-}
-
-func copyAndFreeVoicevoxBytes(ptr *C.uint8_t, length C.uintptr_t) []byte {
-	if C.vv_is_empty_bytes(ptr) {
-		return []byte{}
-	}
-	defer C.voicevox_bytes_free(ptr)
-	if length == 0 {
-		return []byte{}
-	}
-	return C.GoBytes(unsafe.Pointer(ptr), C.int(length))
 }
 
 // resultError translates a VoicevoxResultCode using voicevox_error_result_to_message,

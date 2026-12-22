@@ -9,4 +9,7 @@ const (
 
 	// OnnxRuntimeVersion is the pinned voicevox_onnxruntime version.
 	OnnxRuntimeVersion = "1.23.2"
+
+	// OpenJtalkDicVersion is the pinned Open JTalk UTF-8 dictionary version.
+	OpenJtalkDicVersion = "1.11"
 )

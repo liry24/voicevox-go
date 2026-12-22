@@ -115,6 +115,7 @@ func (p *Pool) Close() error {
 
 	var firstErr error
 	for _, ch := range buckets {
+	drain:
 		for {
 			select {
 			case enc := <-ch:
@@ -122,10 +123,9 @@ func (p *Pool) Close() error {
 					firstErr = err
 				}
 			default:
-				goto nextBucket
+				break drain
 			}
 		}
-	nextBucket:
 	}
 	return firstErr
 }

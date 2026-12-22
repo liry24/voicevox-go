@@ -156,6 +156,7 @@ type fakeReclaimer struct {
 	rssMB               atomic.Int64
 	purgeCalls          atomic.Int32
 	purgeAllocatorCalls atomic.Int32
+	dropPageCacheCalls  atomic.Int32
 }
 
 func (r *fakeReclaimer) Purge() error {
@@ -168,7 +169,44 @@ func (r *fakeReclaimer) PurgeAllocator() error {
 	return nil
 }
 
-func (r *fakeReclaimer) DropPageCache(string) error { return nil }
+func (r *fakeReclaimer) DropPageCache(string) error {
+	r.dropPageCacheCalls.Add(1)
+	return nil
+}
+
+type testPoolEnv struct {
+	pool      *Pool
+	cat       *catalog.Catalog
+	idByPath  map[string]core.ModelID
+	loader    *fakeLoader
+	reclaimer *fakeReclaimer
+	clk       *fakeClock
+}
+
+func newTestPoolEnv(t *testing.T, count int, mutate func(*Config)) *testPoolEnv {
+	t.Helper()
+	cat, idByPath := newTestCatalog(t, count)
+	loader := newFakeLoader(idByPath)
+	reclaimer := &fakeReclaimer{}
+	clk := newFakeClock()
+	cfg := DefaultConfig()
+	cfg.Clock = clk
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	p := New(cat, loader, reclaimer, cfg)
+	t.Cleanup(func() { _ = p.Close() })
+	return &testPoolEnv{
+		pool:      p,
+		cat:       cat,
+		idByPath:  idByPath,
+		loader:    loader,
+		reclaimer: reclaimer,
+		clk:       clk,
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
 
 func (r *fakeReclaimer) CurrentRSSMB() (float64, error) {
 	return float64(r.rssMB.Load()), nil
@@ -408,17 +446,15 @@ func TestPoolSingleflightCoalescing(t *testing.T) {
 
 	const n = 10
 	var wg sync.WaitGroup
-	wg.Add(n)
-	for i := 0; i < n; i++ {
-		go func() {
-			defer wg.Done()
+	for range n {
+		wg.Go(func() {
 			lease, err := p.Acquire(context.Background(), 0)
 			if err != nil {
 				t.Errorf("Acquire: %v", err)
 				return
 			}
 			lease.Release()
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -993,10 +1029,6 @@ func TestPoolEvictionUsesPurgeAllocatorNotFullPurge(t *testing.T) {
 	}
 }
 
-func boolPtr(v bool) *bool                  { return &v }
-func intPtr(v int) *int                     { return &v }
-func durPtr(v time.Duration) *time.Duration { return &v }
-
 func TestPoolUpdatePolicyDynamicSlotsTTLsPurgeAndRace(t *testing.T) {
 	cat, idByPath := newTestCatalog(t, 4)
 	loader := newFakeLoader(idByPath)
@@ -1044,11 +1076,11 @@ func TestPoolUpdatePolicyDynamicSlotsTTLsPurgeAndRace(t *testing.T) {
 	}()
 	time.Sleep(25 * time.Millisecond)
 	snap, err := p.UpdatePolicy(PolicyUpdate{
-		BaseSlots:       intPtr(2),
-		MaxSlots:        intPtr(3),
-		BaseIdleTTL:     durPtr(120 * time.Second),
-		PurgeOnEvict:    boolPtr(false),
-		FreeOSMemOnIdle: boolPtr(false),
+		BaseSlots:       ptr(2),
+		MaxSlots:        ptr(3),
+		BaseIdleTTL:     ptr(120 * time.Second),
+		PurgeOnEvict:    ptr(false),
+		FreeOSMemOnIdle: ptr(false),
 	})
 	if err != nil {
 		t.Fatalf("UpdatePolicy expand: %v", err)
@@ -1083,44 +1115,66 @@ func TestPoolUpdatePolicyDynamicSlotsTTLsPurgeAndRace(t *testing.T) {
 	}
 
 	// 5. Validation errors.
-	if _, err := p.UpdatePolicy(PolicyUpdate{BaseSlots: intPtr(4), MaxSlots: intPtr(2)}); !errors.Is(err, ErrInvalidPolicy) {
+	if _, err := p.UpdatePolicy(PolicyUpdate{BaseSlots: ptr(4), MaxSlots: ptr(2)}); !errors.Is(err, ErrInvalidPolicy) {
 		t.Fatalf("expected ErrInvalidPolicy for max<base, got %v", err)
 	}
-	if _, err := p.UpdatePolicy(PolicyUpdate{BaseIdleTTL: durPtr(-time.Second)}); !errors.Is(err, ErrInvalidPolicy) {
+	if _, err := p.UpdatePolicy(PolicyUpdate{BaseIdleTTL: ptr(-time.Second)}); !errors.Is(err, ErrInvalidPolicy) {
 		t.Fatalf("expected ErrInvalidPolicy for negative BaseIdleTTL, got %v", err)
 	}
 
 	// 6. MaxRSSMB=0 normalizes to -1 (disabled).
-	snap, err = p.UpdatePolicy(PolicyUpdate{MaxRSSMB: intPtr(0)})
+	snap, err = p.UpdatePolicy(PolicyUpdate{MaxRSSMB: ptr(0)})
 	if err != nil || snap.MaxRSSMB != -1 {
 		t.Fatalf("expected MaxRSSMB=0 normalized to -1, got %+v err=%v", snap, err)
 	}
 
 	// 7. Concurrent UpdatePolicy + Acquire race check.
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 40; i++ {
+	wg.Go(func() {
+		for i := range 40 {
 			b := 1 + (i % 2)
 			m := b + (i % 2)
 			_, _ = p.UpdatePolicy(PolicyUpdate{
-				BaseSlots:       intPtr(b),
-				MaxSlots:        intPtr(m),
-				MaxRSSMB:        intPtr(500 + (i%3)*200),
-				PurgeOnEvict:    boolPtr(i%2 == 0),
-				FreeOSMemOnIdle: boolPtr(i%3 == 0),
+				BaseSlots:       ptr(b),
+				MaxSlots:        ptr(m),
+				MaxRSSMB:        ptr(500 + (i%3)*200),
+				PurgeOnEvict:    ptr(i%2 == 0),
+				FreeOSMemOnIdle: ptr(i%3 == 0),
 			})
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 40; i++ {
+	})
+	wg.Go(func() {
+		for i := range 40 {
 			l, err := p.Acquire(ctx, uint32(i%2))
 			if err == nil {
 				l.Release()
 			}
 		}
-	}()
+	})
 	wg.Wait()
+}
+
+func TestPoolDropPageCacheAndUnloadReclaimMode(t *testing.T) {
+	env := newTestPoolEnv(t, 1, func(cfg *Config) {
+		cfg.FreeOSMemOnIdle = ptr(false)
+		cfg.PurgeOnEvict = ptr(true)
+	})
+	l, err := env.pool.Acquire(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Release()
+
+	if got := env.reclaimer.dropPageCacheCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 DropPageCache call on load, got %d", got)
+	}
+	if _, err := env.pool.UnloadAll(); err != nil {
+		t.Fatalf("UnloadAll: %v", err)
+	}
+	if got := env.reclaimer.purgeCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 full Purge calls when FreeOSMemOnIdle=false, got %d", got)
+	}
+	if got := env.reclaimer.purgeAllocatorCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 PurgeAllocator call when FreeOSMemOnIdle=false and PurgeOnEvict=true, got %d", got)
+	}
 }

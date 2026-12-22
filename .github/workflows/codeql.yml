@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libopus-dev curl unzip
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libopus-dev curl
 
           curl -fsSL "https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz" -o /tmp/ort.tgz
           echo "0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb  /tmp/ort.tgz" | sha256sum -c -
@@ -53,13 +53,13 @@ jobs:
           tar -xzf /tmp/ort.tgz -C /tmp/ort
           sudo cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
 
-          curl -fsSL "https://github.com/VOICEVOX/voicevox_core/releases/download/0.17.1/voicevox_core-linux-x64-0.17.1.zip" -o /tmp/core.zip
-          echo "844b49ce48040ecd85c8b2baaf75f77855277a0f92f6e87ea7ec45c820943323  /tmp/core.zip" | sha256sum -c -
-          unzip -q /tmp/core.zip -d /tmp/core
-          sudo cp /tmp/core/voicevox_core-linux-x64-0.17.1/include/voicevox_core.h /usr/local/include/voicevox_core.h
-          sudo cp -a /tmp/core/voicevox_core-linux-x64-0.17.1/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.2/voicevox_core-linux-x64-v0.17.1-liry.2.tar.gz" -o /tmp/core.tar.gz
+          echo "399e89a23ed5740aee0d715558a2dc8fc6498e753e4b5e39998251da87d25322  /tmp/core.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/core.tar.gz -C /tmp/core
+          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.2/include/voicevox_core.h /usr/local/include/voicevox_core.h
+          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.2/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
           sudo ldconfig
-          rm -rf /tmp/ort.tgz /tmp/core.zip /tmp/ort /tmp/core
+          rm -rf /tmp/ort.tgz /tmp/core.tar.gz /tmp/ort /tmp/core
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
