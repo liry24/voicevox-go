@@ -92,12 +92,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		cfg.Host = v
 	}
 	if v := strings.TrimSpace(getenv("VV_PORT")); v != "" {
-		if _, err := parseBoundedInt("VV_PORT", v, 1, 65535); err != nil {
+		if _, err := parsePositiveUint16("VV_PORT", v); err != nil {
 			return cfg, err
 		}
 		cfg.Port = v
 	} else if v := strings.TrimSpace(getenv("PORT")); v != "" {
-		if _, err := parseBoundedInt("PORT", v, 1, 65535); err != nil {
+		if _, err := parsePositiveUint16("PORT", v); err != nil {
 			return cfg, err
 		}
 		cfg.Port = v
@@ -133,11 +133,11 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return cfg, err
 	}
 	if v := strings.TrimSpace(getenv("VV_CPU_NUM_THREADS")); v != "" {
-		n, err := parseBoundedInt("VV_CPU_NUM_THREADS", v, 1, 65535)
+		n, err := parsePositiveUint16("VV_CPU_NUM_THREADS", v)
 		if err != nil {
 			return cfg, err
 		}
-		cfg.CPUNumThreads = uint16(n)
+		cfg.CPUNumThreads = n
 	}
 	if v := strings.TrimSpace(getenv("VV_ONNXRUNTIME_PATH")); v != "" {
 		cfg.OnnxRuntimePath = v
@@ -255,12 +255,12 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-func parseBoundedInt(key, raw string, minVal, maxVal int) (int, error) {
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < minVal || n > maxVal {
-		return 0, fmt.Errorf("invalid %s %q: must be %d..%d", key, raw, minVal, maxVal)
+func parsePositiveUint16(key, raw string) (uint16, error) {
+	n, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("invalid %s %q: must be 1..65535", key, raw)
 	}
-	return n, nil
+	return uint16(n), nil
 }
 
 func parsePositiveIntEnv(getenv func(string) string, key string, dst *int, minVal int) error {
