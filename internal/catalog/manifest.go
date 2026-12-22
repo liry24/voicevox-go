@@ -57,32 +57,28 @@ type RawCharacterMeta struct {
 	Styles      []RawStyleMeta `json:"styles"`
 }
 
-var (
-	embeddedOnce     sync.Once
-	embeddedManifest *Manifest
-	embeddedErr      error
-)
+var loadEmbeddedManifest = sync.OnceValues(func() (*Manifest, error) {
+	return ParseManifest(embeddedManifestJSON)
+})
 
-// ValidateTier validates and normalizes VV_LAZY_VVM_TIER values.
+// ValidateTier validates and normalizes lazy VVM tier values.
 func ValidateTier(raw string) (string, error) {
 	tier := strings.ToLower(strings.TrimSpace(raw))
 	switch tier {
 	case TierNone, TierCommercial, TierFull:
 		return tier, nil
 	default:
-		return "", fmt.Errorf("invalid VV_LAZY_VVM_TIER %q: must be \"\", %q, or %q", raw, TierCommercial, TierFull)
+		return "", fmt.Errorf("invalid lazy VVM tier %q: must be \"\", %q, or %q", raw, TierCommercial, TierFull)
 	}
 }
 
 // EmbeddedManifest returns the read-only embedded VOICEVOX 0.17.1 VVM manifest.
 func EmbeddedManifest() *Manifest {
-	embeddedOnce.Do(func() {
-		embeddedManifest, embeddedErr = ParseManifest(embeddedManifestJSON)
-	})
-	if embeddedErr != nil {
-		panic(fmt.Sprintf("invalid embedded VVM manifest: %v", embeddedErr))
+	m, err := loadEmbeddedManifest()
+	if err != nil {
+		panic(fmt.Sprintf("invalid embedded VVM manifest: %v", err))
 	}
-	return embeddedManifest
+	return m
 }
 
 // ParseManifest parses and validates a manifest JSON document.

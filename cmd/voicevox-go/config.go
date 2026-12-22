@@ -152,7 +152,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if v := getenv("VV_LAZY_VVM_TIER"); strings.TrimSpace(v) != "" {
 		tier, err := catalog.ValidateTier(v)
 		if err != nil {
-			return cfg, err
+			return cfg, fmt.Errorf("VV_LAZY_VVM_TIER: %w", err)
 		}
 		cfg.LazyVVMTier = tier
 	}
@@ -165,7 +165,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	if v := getenv("VV_CACHE_VERIFY_MODE"); strings.TrimSpace(v) != "" {
 		mode, err := catalog.ValidateVerifyMode(v)
 		if err != nil {
-			return cfg, err
+			return cfg, fmt.Errorf("VV_CACHE_VERIFY_MODE: %w", err)
 		}
 		cfg.CacheVerifyMode = mode
 	}

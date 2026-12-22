@@ -31,10 +31,13 @@ static int vv_has_jemalloc(void) {
 	return vv_get_mallctl() != NULL ? 1 : 0;
 }
 
+// jemalloc MALLCTL_ARENAS_ALL (1U << 12 = 4096); libjemalloc-dev is not installed in builder/CI.
+#define VV_MALLCTL_ARENAS_ALL_PURGE "arena.4096.purge"
+
 static int vv_purge_allocator(void) {
 	vv_mallctl_fn fn = vv_get_mallctl();
 	if (fn != NULL) {
-		int rc = fn("arena.4096.purge", NULL, NULL, NULL, 0);
+		int rc = fn(VV_MALLCTL_ARENAS_ALL_PURGE, NULL, NULL, NULL, 0);
 		return (rc == 0) ? 1 : -rc;
 	}
 	malloc_trim(0);
@@ -43,31 +46,16 @@ static int vv_purge_allocator(void) {
 */
 import "C"
 
-import (
-	"fmt"
-	"runtime/debug"
-)
+import "fmt"
 
 // PurgeAllocator synchronously purges jemalloc dirty pages (arena.4096.purge) or falls back to
 // glibc malloc_trim(0) without triggering a Go STW GC / debug.FreeOSMemory().
 func PurgeAllocator() error {
 	rc := int(C.vv_purge_allocator())
 	if rc < 0 {
-		return fmt.Errorf("jemalloc mallctl arena.4096.purge failed with errno %d", -rc)
+		return fmt.Errorf("jemalloc mallctl %s failed with errno %d", C.VV_MALLCTL_ARENAS_ALL_PURGE, -rc)
 	}
 	return nil
-}
-
-// PurgeAll purges native allocator arenas and prompts the Go runtime to return unused heap spans to the OS.
-func PurgeAll() error {
-	err := PurgeAllocator()
-	debug.FreeOSMemory()
-	return err
-}
-
-// Purge synchronously purges native allocator arenas and Go runtime heap spans.
-func Purge() error {
-	return PurgeAll()
 }
 
 // Allocator reports "jemalloc" when libjemalloc's mallctl symbol is loaded (e.g. via LD_PRELOAD),

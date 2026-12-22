@@ -946,6 +946,7 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 		}
 
 		loadedID, err := p.loader.LoadVoiceModel(filePath)
+		_ = p.reclaimer.DropPageCache(filePath)
 		if err != nil {
 			return fmt.Errorf("load model %s: %w", rec.FileName, err)
 		}
