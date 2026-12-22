@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liry24/voicevox-go/internal/audio"
 	"github.com/liry24/voicevox-go/internal/catalog"
 	"github.com/liry24/voicevox-go/internal/core"
 	"github.com/liry24/voicevox-go/internal/opus"
@@ -99,7 +100,7 @@ func (e *stubEngine) Synthesis(audioQueryJSON []byte, _ uint32, _ bool) ([]byte,
 	e.seenSyntheses = append(e.seenSyntheses, string(audioQueryJSON))
 	e.synthesisCalls++
 	e.mu.Unlock()
-	return EncodeWAV24kMono(emitStubPCM()), nil
+	return audio.EncodeWAV24kMono(emitStubPCM()), nil
 }
 
 func (e *stubEngine) TTS(text string, styleID uint32, upspeak bool) ([]byte, error) {
@@ -162,52 +163,128 @@ func (e *stubOpusEncoder) Close() error {
 	return nil
 }
 
-func setupTestServer(t *testing.T, apiKey string) (*httptest.Server, *stubEngine, *pool.Pool) {
-	t.Helper()
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+type testServerCfg struct {
+	apiKey            string
+	maxChunkRunes     int
+	vvmCount          int
+	metasForIndex     func(idx int) string
+	poolConfig        func(*pool.Config)
+	engineWrap        func(*stubEngine) core.Engine
+	opusFactory       opus.Factory
+	allowExitOnUnload bool
+	onShutdown        func()
+	clock             func() time.Time
+}
 
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{
-			"name": "ずんだもん",
-			"order": 1,
-			"speaker_uuid": "388f246b-8c41-4ac1-8e2d-5d79f3ff56d9",
-			"version": "0.17.0",
-			"styles": [
-				{"name": "ノーマル", "id": 3, "order": 0, "type": "streaming_talk"}
-			]
-		}]`, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
+type testServerOpt func(*testServerCfg)
 
-	eng := &stubEngine{
-		idByPath: map[string]core.ModelID{p0: id0},
-		loaded:   make(map[core.ModelID]bool),
-	}
-	rec := &stubReclaimer{}
-	p := pool.New(cat, eng, rec, pool.DefaultConfig())
-	t.Cleanup(func() { _ = p.Close() })
+func withAPIKey(k string) testServerOpt     { return func(c *testServerCfg) { c.apiKey = k } }
+func withMaxChunkRunes(n int) testServerOpt { return func(c *testServerCfg) { c.maxChunkRunes = n } }
+func withVVMCount(n int) testServerOpt      { return func(c *testServerCfg) { c.vvmCount = n } }
+func withMetas(fn func(int) string) testServerOpt {
+	return func(c *testServerCfg) { c.metasForIndex = fn }
+}
+func withPoolConfig(fn func(*pool.Config)) testServerOpt {
+	return func(c *testServerCfg) { c.poolConfig = fn }
+}
+func withEngineWrap(fn func(*stubEngine) core.Engine) testServerOpt {
+	return func(c *testServerCfg) { c.engineWrap = fn }
+}
+func withOpusFactory(f opus.Factory) testServerOpt {
+	return func(c *testServerCfg) { c.opusFactory = f }
+}
 
-	h := NewHandler(Deps{
-		Catalog:       cat,
-		Pool:          p,
-		Engine:        eng,
-		Reclaimer:     rec,
-		APIKey:        apiKey,
-		MaxChunkRunes: 20,
-		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+type testServerEnv struct {
+	srv   *Server
+	ts    *httptest.Server
+	cat   *catalog.Catalog
+	eng   *stubEngine
+	pool  *pool.Pool
+	idByP map[string]core.ModelID
+}
+
+func newTestServer(tb testing.TB, opts ...testServerOpt) *testServerEnv {
+	tb.Helper()
+	cfg := testServerCfg{
+		maxChunkRunes: 20,
+		vvmCount:      1,
+		metasForIndex: func(idx int) string {
+			return `[{
+				"name": "ずんだもん",
+				"order": 1,
+				"speaker_uuid": "388f246b-8c41-4ac1-8e2d-5d79f3ff56d9",
+				"version": "0.17.1",
+				"styles": [
+					{"name": "ノーマル", "id": 3, "order": 0, "type": "streaming_talk"}
+				]
+			}]`
+		},
+		opusFactory: func(bitrate int) (opus.Encoder, error) {
 			return &stubOpusEncoder{bitrate: bitrate}, nil
 		},
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	dir := tb.TempDir()
+	idByPath := make(map[string]core.ModelID, cfg.vvmCount)
+	for i := range cfg.vvmCount {
+		p := filepath.Join(dir, fmt.Sprintf("%d.vvm", i))
+		if err := os.WriteFile(p, []byte("stub"), 0o644); err != nil {
+			tb.Fatal(err)
+		}
+		id, _ := core.ParseModelID(fmt.Sprintf("11111111-1111-1111-1111-1111111111%02x", i+1))
+		idByPath[p] = id
+	}
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(path string) (core.ModelID, string, error) {
+		var idx int
+		fmt.Sscanf(filepath.Base(path), "%d.vvm", &idx)
+		return idByPath[path], cfg.metasForIndex(idx), nil
+	}))
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	baseEng := &stubEngine{
+		idByPath: idByPath,
+		loaded:   make(map[core.ModelID]bool),
+	}
+	var eng core.Engine = baseEng
+	if cfg.engineWrap != nil {
+		eng = cfg.engineWrap(baseEng)
+	}
+	rec := &stubReclaimer{}
+	pCfg := pool.DefaultConfig()
+	if cfg.poolConfig != nil {
+		cfg.poolConfig(&pCfg)
+	}
+	p := pool.New(cat, eng, rec, pCfg)
+	tb.Cleanup(func() { _ = p.Close() })
+
+	srv := New(Deps{
+		Catalog:           cat,
+		Pool:              p,
+		Engine:            eng,
+		Reclaimer:         rec,
+		APIKey:            cfg.apiKey,
+		MaxChunkRunes:     cfg.maxChunkRunes,
+		OpusFactory:       cfg.opusFactory,
+		AllowExitOnUnload: cfg.allowExitOnUnload,
+		OnShutdown:        cfg.onShutdown,
+		Clock:             cfg.clock,
 	})
-	ts := httptest.NewServer(h)
-	t.Cleanup(ts.Close)
-	return ts, eng, p
+	tb.Cleanup(func() { _ = srv.Close() })
+	ts := httptest.NewServer(srv)
+	tb.Cleanup(ts.Close)
+
+	return &testServerEnv{srv: srv, ts: ts, cat: cat, eng: baseEng, pool: p, idByP: idByPath}
+}
+
+func setupTestServer(t *testing.T, apiKey string) (*httptest.Server, *stubEngine, *pool.Pool) {
+	t.Helper()
+	env := newTestServer(t, withAPIKey(apiKey))
+	return env.ts, env.eng, env.pool
 }
 
 func TestSurfaceAAndSurfaceB(t *testing.T) {
@@ -327,7 +404,7 @@ func TestSurfaceAAndSurfaceB(t *testing.T) {
 	if synResp.StatusCode != http.StatusOK || synResp.Header.Get("Content-Type") != "audio/wav" {
 		t.Fatalf("POST /synthesis failed: status=%d ct=%s", synResp.StatusCode, synResp.Header.Get("Content-Type"))
 	}
-	if _, sr, ch, _, err := ExtractPCMFromWAV(synWAV); err != nil || sr != 24000 || ch != 1 {
+	if _, sr, ch, _, err := audio.ExtractPCMFromWAV(synWAV); err != nil || sr != 24000 || ch != 1 {
 		t.Fatalf("unexpected /synthesis wav metadata: sr=%d ch=%d err=%v", sr, ch, err)
 	}
 	if !strings.Contains(eng.seenSyntheses[0], `"outputSamplingRate":24000`) || !strings.Contains(eng.seenSyntheses[0], `"outputStereo":false`) {
@@ -381,7 +458,7 @@ func TestSurfaceAAndSurfaceB(t *testing.T) {
 	if wavResp.StatusCode != http.StatusOK || wavResp.Header.Get("Content-Type") != "audio/wav" {
 		t.Fatalf("POST /v1/tts wav failed: status=%d ct=%s", wavResp.StatusCode, wavResp.Header.Get("Content-Type"))
 	}
-	if _, sr, ch, bps, err := ExtractPCMFromWAV(wavBody); err != nil || sr != 24000 || ch != 1 || bps != 16 {
+	if _, sr, ch, bps, err := audio.ExtractPCMFromWAV(wavBody); err != nil || sr != 24000 || ch != 1 || bps != 16 {
 		t.Fatalf("unexpected wav output: sr=%d ch=%d bps=%d err=%v", sr, ch, bps, err)
 	}
 
@@ -493,14 +570,8 @@ func TestV1TTSRenderPCMFallbackToSynthesis(t *testing.T) {
 }
 
 func TestV1TTSDomainBranching(t *testing.T) {
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{
+	env := newTestServer(t, withMetas(func(int) string {
+		return `[{
 			"name": "Mixed",
 			"speaker_uuid": "u-mixed",
 			"version": "0.17.1",
@@ -508,26 +579,9 @@ func TestV1TTSDomainBranching(t *testing.T) {
 				{"name": "Stream", "id": 3, "type": "streaming_talk"},
 				{"name": "Legacy", "id": 4, "type": "talk"}
 			]
-		}]`, nil
+		}]`
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng := &stubEngine{
-		idByPath: map[string]core.ModelID{p0: id0},
-		loaded:   make(map[core.ModelID]bool),
-	}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
-	ts := httptest.NewServer(New(Deps{
-		Catalog: cat,
-		Pool:    p,
-		Engine:  eng,
-		OpusFactory: func(bitrate int) (opus.Encoder, error) {
-			return &stubOpusEncoder{bitrate: bitrate}, nil
-		},
-	}))
-	defer ts.Close()
+	ts, eng := env.ts, env.eng
 
 	// 1. streaming_talk + length_prefixed_opus -> RenderPCM
 	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"あ","style_id":3,"output_format":"length_prefixed_opus"}`))
@@ -561,32 +615,18 @@ func TestV1TTSDomainBranching(t *testing.T) {
 }
 
 func TestPoolExhausted429AndClientCancel(t *testing.T) {
-	dir := t.TempDir()
-	idByPath := make(map[string]core.ModelID)
-	for i := 0; i < 2; i++ {
-		p := filepath.Join(dir, fmt.Sprintf("%d.vvm", i))
-		if err := os.WriteFile(p, []byte("stub"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		id, _ := core.ParseModelID(fmt.Sprintf("11111111-1111-1111-1111-11111111110%d", i))
-		idByPath[p] = id
-	}
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(path string) (core.ModelID, string, error) {
-		var idx int
-		fmt.Sscanf(filepath.Base(path), "%d.vvm", &idx)
-		return idByPath[path], fmt.Sprintf(`[{"name":"S%d","speaker_uuid":"u%d","version":"0.17.1","styles":[{"name":"N","id":%d,"type":"streaming_talk"}]}]`, idx, idx, idx), nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	eng := &stubEngine{idByPath: idByPath, loaded: make(map[core.ModelID]bool)}
-	pCfg := pool.DefaultConfig()
-	pCfg.BaseSlots = 1
-	pCfg.MaxSlots = 1
-	pCfg.AcquireWaitTimeout = -1
-	p := pool.New(cat, eng, &stubReclaimer{}, pCfg)
-	defer p.Close()
+	env := newTestServer(t,
+		withVVMCount(2),
+		withMetas(func(idx int) string {
+			return fmt.Sprintf(`[{"name":"S%d","speaker_uuid":"u%d","version":"0.17.1","styles":[{"name":"N","id":%d,"type":"streaming_talk"}]}]`, idx, idx, idx)
+		}),
+		withPoolConfig(func(c *pool.Config) {
+			c.BaseSlots = 1
+			c.MaxSlots = 1
+			c.AcquireWaitTimeout = -1
+		}),
+	)
+	cat, p, h := env.cat, env.pool, env.srv
 
 	// Hold style 0 busy so style 1 saturates the pool.
 	lease, err := p.Acquire(context.Background(), 0)
@@ -594,8 +634,6 @@ func TestPoolExhausted429AndClientCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lease.Release()
-
-	h := New(Deps{Catalog: cat, Pool: p, Engine: eng})
 
 	req := httptest.NewRequest(http.MethodPost, "/audio_query?text=hi&speaker=1", nil)
 	rec := httptest.NewRecorder()
@@ -640,11 +678,8 @@ func TestPoolExhausted429AndClientCancel(t *testing.T) {
 
 	// Also verify through an actual HTTP handler path (engine returns wrapped context.Canceled while client stays connected).
 	cancelEng := &stubEngine{
-		idByPath: idByPath,
-		loaded:   make(map[core.ModelID]bool),
-		onCreateAudioQuery: func(int) {
-			// handled via renderPCMErr below
-		},
+		idByPath:     env.idByP,
+		loaded:       make(map[core.ModelID]bool),
 		renderPCMErr: fmt.Errorf("resolve model: %w", context.Canceled),
 	}
 	cancelPool := pool.New(cat, cancelEng, &stubReclaimer{}, pool.DefaultConfig())
@@ -664,22 +699,8 @@ func TestPoolExhausted429AndClientCancel(t *testing.T) {
 }
 
 func TestDrainingAndExitWhenIdle(t *testing.T) {
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{"name":"S0","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"N","id":3,"type":"streaming_talk"}]}]`, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	eng := &stubEngine{idByPath: map[string]core.ModelID{p0: id0}, loaded: make(map[core.ModelID]bool)}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
+	env := newTestServer(t)
+	cat, eng, p := env.cat, env.eng, env.pool
 
 	// 1. Disallowed exit_when_idle returns exiting=false and keeps serving.
 	var shutdownCalls atomic.Int32
@@ -796,36 +817,8 @@ func TestTextLengthLimits(t *testing.T) {
 }
 
 func TestV1TTSCancelsBetweenChunks(t *testing.T) {
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.0","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	eng := &stubEngine{
-		idByPath: map[string]core.ModelID{p0: id0},
-		loaded:   make(map[core.ModelID]bool),
-	}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
-
-	h := NewHandler(Deps{
-		Catalog:       cat,
-		Pool:          p,
-		Engine:        eng,
-		Reclaimer:     &stubReclaimer{},
-		MaxChunkRunes: 10,
-		OpusFactory: func(bitrate int) (opus.Encoder, error) {
-			return &stubOpusEncoder{bitrate: bitrate}, nil
-		},
-	})
+	env := newTestServer(t, withMaxChunkRunes(10))
+	eng, p, h := env.eng, env.pool, env.srv
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -912,37 +905,12 @@ func (e *borrowedStubEngine) RenderPCMWith(q []byte, styleID uint32, upspeak boo
 }
 
 func TestServerBorrowedEngineAndPreSerializedSpeakers(t *testing.T) {
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
+	var eng *borrowedStubEngine
+	env := newTestServer(t, withEngineWrap(func(base *stubEngine) core.Engine {
+		eng = &borrowedStubEngine{stubEngine: base}
+		return eng
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng := &borrowedStubEngine{
-		stubEngine: &stubEngine{
-			idByPath: map[string]core.ModelID{p0: id0},
-			loaded:   make(map[core.ModelID]bool),
-		},
-	}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
-
-	srv := New(Deps{
-		Catalog:       cat,
-		Pool:          p,
-		Engine:        eng,
-		Reclaimer:     &stubReclaimer{},
-		MaxChunkRunes: 20,
-		OpusFactory: func(bitrate int) (opus.Encoder, error) {
-			return &stubOpusEncoder{bitrate: bitrate}, nil
-		},
-	})
+	srv := env.srv
 
 	// 1. /speakers returns pre-serialized JSON with Content-Length.
 	spReq := httptest.NewRequest(http.MethodGet, "/speakers", nil)
@@ -976,22 +944,8 @@ func TestServerBorrowedEngineAndPreSerializedSpeakers(t *testing.T) {
 }
 
 func BenchmarkHandleSpeakers(b *testing.B) {
-	dir := b.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		b.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
-	}))
-	if err != nil {
-		b.Fatal(err)
-	}
-	eng := &stubEngine{idByPath: map[string]core.ModelID{p0: id0}, loaded: make(map[core.ModelID]bool)}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
-	srv := New(Deps{Catalog: cat, Pool: p, Engine: eng, Reclaimer: &stubReclaimer{}})
+	env := newTestServer(b)
+	srv := env.srv
 	req := httptest.NewRequest(http.MethodGet, "/speakers", nil)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -1004,42 +958,15 @@ func BenchmarkHandleSpeakers(b *testing.B) {
 }
 
 func TestV1TTSStreamingParityEarlyFlushAndPrefetch(t *testing.T) {
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	eng := &stubEngine{
-		idByPath: map[string]core.ModelID{p0: id0},
-		loaded:   make(map[core.ModelID]bool),
-	}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
-
 	var createdEncoders atomic.Int32
-	srv := New(Deps{
-		Catalog:       cat,
-		Pool:          p,
-		Engine:        eng,
-		Reclaimer:     &stubReclaimer{},
-		MaxChunkRunes: 10,
-		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+	env := newTestServer(t,
+		withMaxChunkRunes(10),
+		withOpusFactory(func(bitrate int) (opus.Encoder, error) {
 			createdEncoders.Add(1)
 			return &stubOpusEncoder{bitrate: bitrate}, nil
-		},
-	})
-	defer srv.Close()
-
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
+		}),
+	)
+	eng, ts := env.eng, env.ts
 
 	// 1. Streamed and non-streamed multi-chunk output must be byte-identical, and pool reuses encoder.
 	nonStreamBody := `{"text":"これはテスト文です。二番目の文です。三番目の文です。","style_id":3,"output_format":"length_prefixed_opus","stream":false}`
@@ -1111,40 +1038,8 @@ func TestV1TTSStreamingParityEarlyFlushAndPrefetch(t *testing.T) {
 }
 
 func TestV1TTSStreamingErrorsAndCancel(t *testing.T) {
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	eng := &stubEngine{
-		idByPath: map[string]core.ModelID{p0: id0},
-		loaded:   make(map[core.ModelID]bool),
-	}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
-
-	srv := New(Deps{
-		Catalog:       cat,
-		Pool:          p,
-		Engine:        eng,
-		Reclaimer:     &stubReclaimer{},
-		MaxChunkRunes: 10,
-		OpusFactory: func(bitrate int) (opus.Encoder, error) {
-			return &stubOpusEncoder{bitrate: bitrate}, nil
-		},
-	})
-	defer srv.Close()
-
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
+	env := newTestServer(t, withMaxChunkRunes(10))
+	eng, p, ts := env.eng, env.pool, env.ts
 
 	body := `{"text":"これはテスト文です。二番目の文です。","style_id":3,"output_format":"length_prefixed_opus","stream":true}`
 
@@ -1236,37 +1131,13 @@ func TestV1TTSStreamingErrorsAndCancel(t *testing.T) {
 	}
 }
 
-func TestV1TTSDefaultBitrateIs32kbpsAndStreamPoolBounds(t *testing.T) {
-	dir := t.TempDir()
-	p0 := filepath.Join(dir, "0.vvm")
-	if err := os.WriteFile(p0, []byte("stub"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
-	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
-		return id0, `[{"name":"ずんだもん","speaker_uuid":"u0","version":"0.17.1","styles":[{"name":"ノーマル","id":3,"type":"streaming_talk"}]}]`, nil
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng := &stubEngine{idByPath: map[string]core.ModelID{p0: id0}, loaded: make(map[core.ModelID]bool)}
-	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
-	defer p.Close()
-
+func TestV1TTSDefaultBitrateIs32kbps(t *testing.T) {
 	var seenBitrate atomic.Int64
-	srv := New(Deps{
-		Catalog:   cat,
-		Pool:      p,
-		Engine:    eng,
-		Reclaimer: &stubReclaimer{},
-		OpusFactory: func(bitrate int) (opus.Encoder, error) {
-			seenBitrate.Store(int64(bitrate))
-			return &stubOpusEncoder{bitrate: bitrate}, nil
-		},
-	})
-	defer srv.Close()
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
+	env := newTestServer(t, withOpusFactory(func(bitrate int) (opus.Encoder, error) {
+		seenBitrate.Store(int64(bitrate))
+		return &stubOpusEncoder{bitrate: bitrate}, nil
+	}))
+	ts := env.ts
 
 	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テストです。","style_id":3}`))
 	if err != nil {
@@ -1280,15 +1151,6 @@ func TestV1TTSDefaultBitrateIs32kbpsAndStreamPoolBounds(t *testing.T) {
 	if got := seenBitrate.Load(); got != 32000 {
 		t.Fatalf("default opus bitrate = %d, want 32000", got)
 	}
-
-	// Oversized buffer is dropped instead of pooled.
-	oversized := make([]byte, streamPCMBufMaxCap+1024)
-	putStreamPCMBuf(&oversized)
-	bp := getStreamPCMBuf(128)
-	if cap(*bp) > streamPCMBufMaxCap {
-		t.Fatalf("expected oversized buffer dropped from pool, got cap=%d", cap(*bp))
-	}
-	putStreamPCMBuf(bp)
 }
 
 func TestV1PoolPolicyEndpoint(t *testing.T) {

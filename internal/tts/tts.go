@@ -1,0 +1,532 @@
+package tts
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/liry24/voicevox-go/internal/audio"
+	"github.com/liry24/voicevox-go/internal/catalog"
+	"github.com/liry24/voicevox-go/internal/chunker"
+	"github.com/liry24/voicevox-go/internal/core"
+	"github.com/liry24/voicevox-go/internal/opus"
+	"github.com/liry24/voicevox-go/internal/pool"
+)
+
+const (
+	// DefaultMaxTextRunes caps total input text runes accepted by /v1/tts.
+	DefaultMaxTextRunes = 1000
+
+	// FormatLengthPrefixedOpus returns buffered 4-byte LE length-prefixed Opus frames.
+	FormatLengthPrefixedOpus = "length_prefixed_opus"
+	// FormatWAV returns a 24 kHz 16-bit LE mono RIFF/WAVE payload.
+	FormatWAV = "wav"
+)
+
+var (
+	// ErrClientWrite marks errors returned by streaming consumer write callbacks (no abort panic).
+	ErrClientWrite = errors.New("client stream write failed")
+)
+
+// ValidationError represents invalid caller-supplied synthesis parameters (HTTP 400).
+type ValidationError struct {
+	Msg string
+}
+
+func (e *ValidationError) Error() string { return e.Msg }
+
+// DecodeError represents unexpected synthesized audio format or WAV decode failures (HTTP 500).
+type DecodeError struct {
+	Msg string
+}
+
+func (e *DecodeError) Error() string { return e.Msg }
+
+// OpusEncodeError represents failures acquiring or driving an Opus encoder (HTTP 500).
+type OpusEncodeError struct {
+	Err error
+}
+
+func (e *OpusEncodeError) Error() string { return e.Err.Error() }
+func (e *OpusEncodeError) Unwrap() error { return e.Err }
+
+// Metrics tracks per-request synthesis latency and audio duration counters.
+type Metrics struct {
+	LoadMs   int64
+	SlotHit  bool
+	ModelID  string
+	QueryNs  atomic.Int64
+	SynthNs  atomic.Int64
+	OpusNs   atomic.Int64
+	PCMBytes atomic.Int64
+}
+
+// AudioMs returns the synthesized audio duration in milliseconds (24 kHz mono 16-bit = 48 B/ms).
+func (m *Metrics) AudioMs() int64 {
+	return (m.PCMBytes.Load() * 1000) / int64(core.NativeSamplingRate*2)
+}
+
+// Request describes a validated or raw /v1/tts synthesis request.
+type Request struct {
+	Text              string
+	StyleID           uint32
+	SpeedScale        float64
+	PitchScale        float64
+	IntonationScale   float64
+	VolumeScale       float64
+	PrePhonemeLength  float64
+	PostPhonemeLength float64
+	OutputFormat      string
+	OpusBitrate       int
+	Chunks            []string
+}
+
+// Service orchestrates chunked VOICEVOX synthesis, AudioQuery patching, single-copy WAV
+// assembly, pooled Opus encoding, and depth-1 prefetch streaming without HTTP dependencies.
+type Service struct {
+	catalog       *catalog.Catalog
+	pool          *pool.Pool
+	engine        core.Engine
+	opusPool      *opus.Pool
+	maxChunkRunes int
+	maxTextRunes  int
+}
+
+// Config configures a Service.
+type Config struct {
+	Catalog       *catalog.Catalog
+	Pool          *pool.Pool
+	Engine        core.Engine
+	OpusFactory   opus.Factory
+	MaxChunkRunes int
+	MaxTextRunes  int
+}
+
+// New constructs a Service owning a bounded Opus encoder pool.
+func New(cfg Config) *Service {
+	opusFactory := cfg.OpusFactory
+	if opusFactory == nil {
+		opusFactory = opus.NewEncoder
+	}
+	maxChunkRunes := cfg.MaxChunkRunes
+	if maxChunkRunes <= 0 {
+		maxChunkRunes = chunker.DefaultMaxRunes
+	}
+	maxTextRunes := cfg.MaxTextRunes
+	if maxTextRunes <= 0 {
+		maxTextRunes = DefaultMaxTextRunes
+	}
+	return &Service{
+		catalog:       cfg.Catalog,
+		pool:          cfg.Pool,
+		engine:        cfg.Engine,
+		opusPool:      opus.NewPool(opusFactory, opus.DefaultPoolPerBitrate),
+		maxChunkRunes: maxChunkRunes,
+		maxTextRunes:  maxTextRunes,
+	}
+}
+
+// Close releases pooled Opus encoders.
+func (s *Service) Close() error {
+	if s.opusPool != nil {
+		return s.opusPool.Close()
+	}
+	return nil
+}
+
+// Validate checks text limits, splits chunks, validates format, Opus bitrate, and synthesis scales.
+func (s *Service) Validate(req Request) (Request, error) {
+	if utf8.RuneCountInString(req.Text) > s.maxTextRunes {
+		return Request{}, &ValidationError{Msg: fmt.Sprintf("text exceeds maximum length of %d runes", s.maxTextRunes)}
+	}
+	chunks := chunker.Split(req.Text, s.maxChunkRunes)
+	if len(chunks) == 0 {
+		return Request{}, &ValidationError{Msg: "text must not be empty"}
+	}
+	req.Chunks = chunks
+
+	if req.OutputFormat == "" {
+		req.OutputFormat = FormatLengthPrefixedOpus
+	}
+	if req.OutputFormat != FormatLengthPrefixedOpus && req.OutputFormat != FormatWAV {
+		return Request{}, &ValidationError{Msg: fmt.Sprintf("unsupported output_format %q (expected length_prefixed_opus or wav)", req.OutputFormat)}
+	}
+
+	bitrate, err := opus.ValidateBitrate(req.OpusBitrate)
+	if err != nil {
+		return Request{}, &ValidationError{Msg: err.Error()}
+	}
+	req.OpusBitrate = bitrate
+
+	if err := validateScales(req.SpeedScale, req.PitchScale, req.IntonationScale, req.VolumeScale, req.PrePhonemeLength, req.PostPhonemeLength); err != nil {
+		return Request{}, &ValidationError{Msg: err.Error()}
+	}
+	return req, nil
+}
+
+func validateScales(speed, pitch, intonation, volume, pre, post float64) error {
+	for _, val := range []float64{speed, pitch, intonation, volume, pre, post} {
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return errors.New("numeric synthesis parameters must be finite")
+		}
+	}
+	if speed <= 0 {
+		return errors.New("speed_scale must be > 0")
+	}
+	if volume < 0 {
+		return errors.New("volume_scale must be >= 0")
+	}
+	if pre < 0 {
+		return errors.New("pre_phoneme_length must be >= 0")
+	}
+	if post < 0 {
+		return errors.New("post_phoneme_length must be >= 0")
+	}
+	return nil
+}
+
+type chunkSynthFn func(ctx context.Context, i int, chunk string, fn func(pcm []byte) error) error
+
+func (s *Service) acquireAndPrepare(ctx context.Context, req Request) (*pool.Lease, *Metrics, chunkSynthFn, error) {
+	loadStart := time.Now()
+	lease, err := s.pool.Acquire(ctx, req.StyleID)
+	loadMs := time.Since(loadStart).Milliseconds()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	metrics := &Metrics{
+		LoadMs:  loadMs,
+		SlotHit: lease.Hit,
+		ModelID: lease.ModelID.String(),
+	}
+
+	useRenderPCM := req.OutputFormat == FormatLengthPrefixedOpus && s.catalog.StyleType(req.StyleID) == "streaming_talk"
+	zero := 0.0
+	speed, pitch, intonation, volume := req.SpeedScale, req.PitchScale, req.IntonationScale, req.VolumeScale
+	prePhoneme, postPhoneme := req.PrePhonemeLength, req.PostPhonemeLength
+	chunks := req.Chunks
+	styleID := req.StyleID
+
+	synthChunkWith := func(cctx context.Context, i int, chunk string, fn func(pcm []byte) error) error {
+		if err := cctx.Err(); err != nil {
+			return err
+		}
+		qStart := time.Now()
+		queryJSON, err := s.engine.CreateAudioQuery(chunk, styleID)
+		if err != nil {
+			metrics.QueryNs.Add(time.Since(qStart).Nanoseconds())
+			return err
+		}
+
+		chunkPre := &zero
+		if i == 0 {
+			chunkPre = &prePhoneme
+		}
+		chunkPost := &zero
+		if i == len(chunks)-1 {
+			chunkPost = &postPhoneme
+		}
+
+		patched, err := core.ApplyAudioQueryOverrides(queryJSON, core.AudioQueryOverrides{
+			SpeedScale:        &speed,
+			PitchScale:        &pitch,
+			IntonationScale:   &intonation,
+			VolumeScale:       &volume,
+			PrePhonemeLength:  chunkPre,
+			PostPhonemeLength: chunkPost,
+		})
+		metrics.QueryNs.Add(time.Since(qStart).Nanoseconds())
+		if err != nil {
+			return fmt.Errorf("patch audio_query: %w", err)
+		}
+
+		if err := cctx.Err(); err != nil {
+			return err
+		}
+
+		validateAndCall := func(pcm []byte) error {
+			if len(pcm)%2 != 0 {
+				return &DecodeError{Msg: fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm))}
+			}
+			metrics.PCMBytes.Add(int64(len(pcm)))
+			return fn(pcm)
+		}
+		sStart := time.Now()
+		if useRenderPCM {
+			err = s.renderPCMWith(patched, styleID, validateAndCall)
+			if errors.Is(err, core.ErrStyleNotFound) {
+				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
+				err = s.synthesizePCMWith(patched, styleID, validateAndCall)
+			}
+			metrics.SynthNs.Add(time.Since(sStart).Nanoseconds())
+			return err
+		}
+		err = s.synthesizePCMWith(patched, styleID, validateAndCall)
+		metrics.SynthNs.Add(time.Since(sStart).Nanoseconds())
+		return err
+	}
+
+	return lease, metrics, synthChunkWith, nil
+}
+
+// SynthesizeBuffered synthesizes all chunks into a single WAV (single-copy with 44-byte header
+// prefix) or length-prefixed Opus payload, releasing the VVM slot lease before returning.
+func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, *Metrics, error) {
+	lease, metrics, synthChunkWith, err := s.acquireAndPrepare(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer lease.Release()
+
+	if req.OutputFormat == FormatWAV {
+		wavOut := make([]byte, audio.WAVHeaderSize)
+		for i, chunk := range req.Chunks {
+			if err := synthChunkWith(ctx, i, chunk, func(pcm []byte) error {
+				wavOut = append(wavOut, pcm...)
+				return nil
+			}); err != nil {
+				return nil, nil, err
+			}
+		}
+		lease.Release()
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		audio.WriteWAV24kMonoHeader(wavOut[:audio.WAVHeaderSize], uint32(len(wavOut)-audio.WAVHeaderSize))
+		return wavOut, metrics, nil
+	}
+
+	var (
+		enc        opus.Encoder
+		se         *opus.StreamEncoder
+		opusStream []byte
+	)
+	defer func() {
+		if enc != nil {
+			s.opusPool.Release(req.OpusBitrate, enc)
+		}
+	}()
+
+	for i, chunk := range req.Chunks {
+		if err := synthChunkWith(ctx, i, chunk, func(pcm []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if enc == nil {
+				var acqErr error
+				enc, acqErr = s.opusPool.Acquire(req.OpusBitrate)
+				if acqErr != nil {
+					return &OpusEncodeError{Err: fmt.Errorf("create opus encoder: %w", acqErr)}
+				}
+				se = opus.NewStreamEncoder(enc)
+			}
+			var encErr error
+			oStart := time.Now()
+			opusStream, encErr = se.WritePCM(pcm, opusStream)
+			metrics.OpusNs.Add(time.Since(oStart).Nanoseconds())
+			return encErr
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// Release the VVM slot lease before flushing the final Opus frame.
+	lease.Release()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	if se != nil {
+		oStart := time.Now()
+		opusStream, err = se.Flush(opusStream)
+		metrics.OpusNs.Add(time.Since(oStart).Nanoseconds())
+		if err != nil {
+			return nil, nil, &OpusEncodeError{Err: fmt.Errorf("encode opus stream: %w", err)}
+		}
+	}
+	return opusStream, metrics, nil
+}
+
+type chunkResult struct {
+	buf *[]byte
+	err error
+}
+
+func (r chunkResult) pcmBytes() []byte {
+	if r.buf == nil {
+		return nil
+	}
+	return *r.buf
+}
+
+// StreamOpus runs depth-1 prefetched synthesis and Opus encoding.
+// Chunk 0 is synthesized and encoded BEFORE onStart is invoked so callers can still emit
+// HTTP error responses pre-commit. Once onStart returns nil, committed is true and any
+// subsequent non-ErrClientWrite error signals a post-commit producer/encoder failure.
+func (s *Service) StreamOpus(
+	ctx context.Context,
+	req Request,
+	onStart func(singleChunk bool, metrics *Metrics) error,
+	onChunk func(opusBytes []byte) error,
+) (committed bool, metrics *Metrics, err error) {
+	lease, metrics, synthChunkWith, err := s.acquireAndPrepare(ctx, req)
+	if err != nil {
+		return false, nil, err
+	}
+
+	singleChunk := len(req.Chunks) == 1
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	ch := make(chan chunkResult, 1)
+	done := make(chan struct{})
+
+	// Depth-1 prefetch producer overlaps synthesis of chunk i+1 with Opus encode/write of chunk i.
+	go func() {
+		defer close(done)
+		defer close(ch)
+		defer lease.Release()
+		for i, chunk := range req.Chunks {
+			var owned *[]byte
+			synthErr := synthChunkWith(pipeCtx, i, chunk, func(pcm []byte) error {
+				if len(pcm) > 0 {
+					owned = getStreamPCMBuf(len(pcm))
+					copy(*owned, pcm)
+				}
+				return nil
+			})
+			select {
+			case ch <- chunkResult{buf: owned, err: synthErr}:
+			case <-pipeCtx.Done():
+				putStreamPCMBuf(owned)
+				return
+			}
+			if synthErr != nil {
+				return
+			}
+		}
+	}()
+	// Single defer guarantees producer cancellation, wait, and pooled buffer draining on every exit path.
+	defer func() {
+		pipeCancel()
+		<-done
+		for rem := range ch {
+			putStreamPCMBuf(rem.buf)
+		}
+	}()
+
+	first, ok := <-ch
+	if !ok {
+		return false, metrics, ctx.Err()
+	}
+	if first.err != nil {
+		putStreamPCMBuf(first.buf)
+		return false, metrics, first.err
+	}
+
+	enc, err := s.opusPool.Acquire(req.OpusBitrate)
+	if err != nil {
+		putStreamPCMBuf(first.buf)
+		return false, metrics, &OpusEncodeError{Err: fmt.Errorf("create opus encoder: %w", err)}
+	}
+	defer s.opusPool.Release(req.OpusBitrate, enc)
+
+	se := opus.NewStreamEncoder(enc)
+	firstPCM := first.pcmBytes()
+	oStart := time.Now()
+	outBuf, err := se.WritePCM(firstPCM, make([]byte, 0, max(256, len(firstPCM)/8)))
+	if err == nil && singleChunk {
+		outBuf, err = se.Flush(outBuf)
+	}
+	metrics.OpusNs.Add(time.Since(oStart).Nanoseconds())
+	putStreamPCMBuf(first.buf)
+	first.buf = nil
+	if err != nil {
+		return false, metrics, &OpusEncodeError{Err: fmt.Errorf("encode opus stream: %w", err)}
+	}
+
+	if err := onStart(singleChunk, metrics); err != nil {
+		return false, metrics, err
+	}
+	committed = true
+
+	if len(outBuf) > 0 {
+		if err := onChunk(outBuf); err != nil {
+			return true, metrics, fmt.Errorf("%w: %w", ErrClientWrite, err)
+		}
+	}
+
+	for res := range ch {
+		if res.err != nil {
+			putStreamPCMBuf(res.buf)
+			if ctx.Err() != nil {
+				return true, metrics, ctx.Err()
+			}
+			return true, metrics, fmt.Errorf("stream chunk failed: %w", res.err)
+		}
+		oStart = time.Now()
+		outBuf, err = se.WritePCM(res.pcmBytes(), outBuf[:0])
+		metrics.OpusNs.Add(time.Since(oStart).Nanoseconds())
+		putStreamPCMBuf(res.buf)
+		if err != nil {
+			return true, metrics, fmt.Errorf("stream opus encode failed: %w", err)
+		}
+		if len(outBuf) > 0 {
+			if err := onChunk(outBuf); err != nil {
+				return true, metrics, fmt.Errorf("%w: %w", ErrClientWrite, err)
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return true, metrics, err
+	}
+	if !singleChunk {
+		oStart = time.Now()
+		outBuf, err = se.Flush(outBuf[:0])
+		metrics.OpusNs.Add(time.Since(oStart).Nanoseconds())
+		if err != nil {
+			return true, metrics, fmt.Errorf("stream opus flush failed: %w", err)
+		}
+		if len(outBuf) > 0 {
+			if err := onChunk(outBuf); err != nil {
+				return true, metrics, fmt.Errorf("%w: %w", ErrClientWrite, err)
+			}
+		}
+	}
+	return true, metrics, nil
+}
+
+func (s *Service) renderPCMWith(patched []byte, styleID uint32, fn func(pcm []byte) error) error {
+	if be, ok := s.engine.(core.BorrowedEngine); ok {
+		return be.RenderPCMWith(patched, styleID, true, fn)
+	}
+	pcm, err := s.engine.RenderPCM(patched, styleID, true)
+	if err != nil {
+		return err
+	}
+	return fn(pcm)
+}
+
+func (s *Service) synthesizePCMWith(patched []byte, styleID uint32, fn func(pcm []byte) error) error {
+	decodeAndCall := func(wavBytes []byte) error {
+		pcm, sr, ch, bps, err := audio.ExtractPCMFromWAV(wavBytes)
+		if err != nil {
+			return &DecodeError{Msg: fmt.Sprintf("decode synthesized wav: %v", err)}
+		}
+		if sr != core.NativeSamplingRate || ch != 1 || bps != 16 {
+			return &DecodeError{Msg: fmt.Sprintf("unexpected native synthesis format: %dHz %dch %dbit", sr, ch, bps)}
+		}
+		return fn(pcm)
+	}
+	if be, ok := s.engine.(core.BorrowedEngine); ok {
+		return be.SynthesisWith(patched, styleID, true, decodeAndCall)
+	}
+	wavBytes, err := s.engine.Synthesis(patched, styleID, true)
+	if err != nil {
+		return err
+	}
+	return decodeAndCall(wavBytes)
+}
