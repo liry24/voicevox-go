@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -92,14 +93,12 @@ func (v SemVer) String() string {
 
 // CompareSemVer compares two semantic versions using SemVer 2.0.0 precedence.
 func CompareSemVer(a, b SemVer) int {
-	if a.Major != b.Major {
-		return cmpInt(a.Major, b.Major)
-	}
-	if a.Minor != b.Minor {
-		return cmpInt(a.Minor, b.Minor)
-	}
-	if a.Patch != b.Patch {
-		return cmpInt(a.Patch, b.Patch)
+	if c := cmp.Or(
+		cmp.Compare(a.Major, b.Major),
+		cmp.Compare(a.Minor, b.Minor),
+		cmp.Compare(a.Patch, b.Patch),
+	); c != 0 {
+		return c
 	}
 	if !a.HasPre && !b.HasPre {
 		return 0
@@ -110,13 +109,21 @@ func CompareSemVer(a, b SemVer) int {
 	if !b.HasPre {
 		return -1
 	}
-	if a.PreName != b.PreName {
-		if a.PreName < b.PreName {
-			return -1
-		}
-		return 1
+	return cmp.Or(
+		cmp.Compare(a.PreName, b.PreName),
+		cmp.Compare(a.PreNum, b.PreNum),
+	)
+}
+
+func (v SemVer) bumpCore(bump Bump) SemVer {
+	switch bump {
+	case BumpMajor:
+		return SemVer{Major: v.Major + 1}
+	case BumpMinor:
+		return SemVer{Major: v.Major, Minor: v.Minor + 1}
+	default:
+		return SemVer{Major: v.Major, Minor: v.Minor, Patch: v.Patch + 1}
 	}
-	return cmpInt(a.PreNum, b.PreNum)
 }
 
 // Next returns the next version after applying bump and optional prerelease identifier.
@@ -126,26 +133,13 @@ func (v SemVer) Next(bump Bump, prerelease string) SemVer {
 		if v.HasPre {
 			return SemVer{Major: v.Major, Minor: v.Minor, Patch: v.Patch}
 		}
-		switch bump {
-		case BumpMajor:
-			return SemVer{Major: v.Major + 1}
-		case BumpMinor:
-			return SemVer{Major: v.Major, Minor: v.Minor + 1}
-		default:
-			return SemVer{Major: v.Major, Minor: v.Minor, Patch: v.Patch + 1}
-		}
+		return v.bumpCore(bump)
 	}
 
 	if v.HasPre {
+		preNum := 0
 		if v.PreName == pre {
-			return SemVer{
-				Major:   v.Major,
-				Minor:   v.Minor,
-				Patch:   v.Patch,
-				HasPre:  true,
-				PreName: pre,
-				PreNum:  v.PreNum + 1,
-			}
+			preNum = v.PreNum + 1
 		}
 		return SemVer{
 			Major:   v.Major,
@@ -153,19 +147,11 @@ func (v SemVer) Next(bump Bump, prerelease string) SemVer {
 			Patch:   v.Patch,
 			HasPre:  true,
 			PreName: pre,
-			PreNum:  0,
+			PreNum:  preNum,
 		}
 	}
 
-	next := v
-	switch bump {
-	case BumpMajor:
-		next = SemVer{Major: v.Major + 1}
-	case BumpMinor:
-		next = SemVer{Major: v.Major, Minor: v.Minor + 1}
-	default:
-		next = SemVer{Major: v.Major, Minor: v.Minor, Patch: v.Patch + 1}
-	}
+	next := v.bumpCore(bump)
 	next.HasPre = true
 	next.PreName = pre
 	next.PreNum = 0
@@ -198,14 +184,11 @@ var allowedCommitTypes = map[string]bool{
 
 // ParseCommit parses a commit header and body according to Conventional Commits.
 func ParseCommit(hash, subject, body string) Commit {
-	short := hash
-	if len(short) > 7 {
-		short = short[:7]
-	}
+	trimmedHash := strings.TrimSpace(hash)
 	trimmed := strings.TrimSpace(subject)
 	c := Commit{
-		Hash:      strings.TrimSpace(hash),
-		ShortHash: strings.TrimSpace(short),
+		Hash:      trimmedHash,
+		ShortHash: shortSHA(trimmedHash),
 		Subject:   trimmed,
 		Breaking:  breakBodyRE.MatchString(body),
 	}
@@ -337,13 +320,9 @@ func writeSection(b *strings.Builder, title string, items []string) {
 	}
 }
 
-func cmpInt(a, b int) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	default:
-		return 0
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
 	}
+	return sha
 }

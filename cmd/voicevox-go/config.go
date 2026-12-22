@@ -12,6 +12,7 @@ import (
 
 	"github.com/liry24/voicevox-go/internal/catalog"
 	"github.com/liry24/voicevox-go/internal/chunker"
+	"github.com/liry24/voicevox-go/internal/core"
 	"github.com/liry24/voicevox-go/internal/pool"
 	"github.com/liry24/voicevox-go/internal/server"
 )
@@ -64,9 +65,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		Port:                "50021",
 		UnixSocketMode:      0o600,
 		APIKey:              getenv("VV_API_KEY"),
-		CPUNumThreads:       2,
-		OnnxRuntimePath:     "/usr/local/lib/libvoicevox_onnxruntime.so.1.23.2",
-		OpenJtalkDicDir:     "/usr/local/share/open_jtalk_dic_utf_8-1.11",
+		CPUNumThreads:       core.DefaultCPUNumThreads,
+		OnnxRuntimePath:     core.DefaultOnnxRuntimePath,
+		OpenJtalkDicDir:     core.DefaultOpenJtalkDicDir,
 		ModelsDir:           "/var/lib/voicevox/models",
 		LazyCacheDir:        catalog.DefaultLazyCacheDir,
 		LazyCacheMaxMB:      catalog.DefaultLazyCacheMaxMB,
@@ -91,15 +92,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		cfg.Host = v
 	}
 	if v := strings.TrimSpace(getenv("VV_PORT")); v != "" {
-		p, err := strconv.Atoi(v)
-		if err != nil || p < 1 || p > 65535 {
-			return cfg, fmt.Errorf("invalid VV_PORT %q: must be 1..65535", v)
+		if _, err := parseBoundedInt("VV_PORT", v, 1, 65535); err != nil {
+			return cfg, err
 		}
 		cfg.Port = v
 	} else if v := strings.TrimSpace(getenv("PORT")); v != "" {
-		p, err := strconv.Atoi(v)
-		if err != nil || p < 1 || p > 65535 {
-			return cfg, fmt.Errorf("invalid PORT %q: must be 1..65535", v)
+		if _, err := parseBoundedInt("PORT", v, 1, 65535); err != nil {
+			return cfg, err
 		}
 		cfg.Port = v
 	}
@@ -134,9 +133,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return cfg, err
 	}
 	if v := strings.TrimSpace(getenv("VV_CPU_NUM_THREADS")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 65535 {
-			return cfg, fmt.Errorf("invalid VV_CPU_NUM_THREADS %q: must be 1..65535", v)
+		n, err := parseBoundedInt("VV_CPU_NUM_THREADS", v, 1, 65535)
+		if err != nil {
+			return cfg, err
 		}
 		cfg.CPUNumThreads = uint16(n)
 	}
@@ -213,7 +212,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		return cfg, err
 	}
 	// Map 0 -> -1 so pool treats it as explicitly disabled rather than default.
-	if strings.TrimSpace(getenv("VV_MAX_RSS_MB")) == "0" {
+	if strings.TrimSpace(getenv("VV_MAX_RSS_MB")) != "" && cfg.MaxRSSMB == 0 {
 		cfg.MaxRSSMB = -1
 	}
 	if strings.TrimSpace(getenv("VV_MIN_DWELL_TTL")) != "" && cfg.MinDwellTTL == 0 {
@@ -254,6 +253,14 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func parseBoundedInt(key, raw string, minVal, maxVal int) (int, error) {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minVal || n > maxVal {
+		return 0, fmt.Errorf("invalid %s %q: must be %d..%d", key, raw, minVal, maxVal)
+	}
+	return n, nil
 }
 
 func parsePositiveIntEnv(getenv func(string) string, key string, dst *int, minVal int) error {

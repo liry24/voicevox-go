@@ -2,6 +2,8 @@
 
 package core
 
+import "github.com/liry24/voicevox-go/internal/version"
+
 // Synthesizer is a non-CGO stub implementation that satisfies Engine on non-Linux/non-CGO builds.
 type Synthesizer struct{}
 
@@ -20,7 +22,7 @@ func InspectVoiceModelFile(string) (ModelID, string, error) {
 	return ModelID{}, "", ErrUnsupportedPlatform
 }
 
-func (*Synthesizer) Version() string                        { return "0.17.1-stub" }
+func (*Synthesizer) Version() string                        { return version.CoreVersion + "-stub" }
 func (*Synthesizer) LoadVoiceModel(string) (ModelID, error) { return ModelID{}, ErrUnsupportedPlatform }
 func (*Synthesizer) UnloadVoiceModel(ModelID) error         { return ErrUnsupportedPlatform }
 func (*Synthesizer) IsLoadedVoiceModel(ModelID) bool        { return false }

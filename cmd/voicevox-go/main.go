@@ -72,23 +72,7 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 	}
 
 	if *dumpSpeakers {
-		cat, err := catalog.Build(catalog.BuildOptions{
-			ModelsDir: cfg.ModelsDir,
-			Tier:      cfg.LazyVVMTier,
-			Inspector: deps.Inspector,
-			Logger:    errLogger,
-		})
-		if err != nil {
-			errLogger.Error("failed to build VVM catalog for --dump-speakers", "models_dir", cfg.ModelsDir, "tier", cfg.LazyVVMTier, "error", err)
-			return err
-		}
-		enc := json.NewEncoder(stdout)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(cat.Speakers()); err != nil {
-			errLogger.Error("failed to encode speakers JSON", "error", err)
-			return err
-		}
-		return nil
+		return dumpSpeakersCatalog(cfg, deps.Inspector, stdout, errLogger)
 	}
 
 	logger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{
@@ -249,41 +233,8 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		IdleTimeout:       120 * time.Second,
 	}
 
-	if cfg.WatchStdin && stdin != nil {
-		go func() {
-			var buf [1]byte
-			for {
-				if _, err := stdin.Read(buf[:]); err != nil {
-					logger.Info("stdin closed; beginning graceful drain", "error", err)
-					srvHandler.BeginDrain()
-					shutdownCancel()
-					return
-				}
-			}
-		}()
-	}
-
 	var idleWG sync.WaitGroup
-	if cfg.IdleExitTTL > 0 {
-		interval := idleCheckInterval(cfg.IdleExitTTL)
-		idleWG.Add(1)
-		go func() {
-			defer idleWG.Done()
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-shutdownCtx.Done():
-					return
-				case <-ticker.C:
-					if srvHandler.TryDrainIfIdle(cfg.IdleExitTTL) {
-						logger.Info("idle exit TTL reached; beginning graceful drain", "idle_exit_ttl", cfg.IdleExitTTL.String())
-						return
-					}
-				}
-			}
-		}()
-	}
+	startIdleAndStdinWatchers(cfg, stdin, srvHandler, shutdownCtx, shutdownCancel, &idleWG, logger)
 	defer idleWG.Wait()
 
 	listenAddr := ln.Addr().String()
@@ -326,13 +277,69 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 	}
 }
 
+func dumpSpeakersCatalog(cfg Config, inspector catalog.Inspector, stdout io.Writer, errLogger *slog.Logger) error {
+	cat, err := catalog.Build(catalog.BuildOptions{
+		ModelsDir: cfg.ModelsDir,
+		Tier:      cfg.LazyVVMTier,
+		Inspector: inspector,
+		Logger:    errLogger,
+	})
+	if err != nil {
+		errLogger.Error("failed to build VVM catalog for --dump-speakers", "models_dir", cfg.ModelsDir, "tier", cfg.LazyVVMTier, "error", err)
+		return err
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(cat.Speakers()); err != nil {
+		errLogger.Error("failed to encode speakers JSON", "error", err)
+		return err
+	}
+	return nil
+}
+
+func startIdleAndStdinWatchers(
+	cfg Config,
+	stdin io.Reader,
+	srvHandler *server.Server,
+	shutdownCtx context.Context,
+	shutdownCancel context.CancelFunc,
+	idleWG *sync.WaitGroup,
+	logger *slog.Logger,
+) {
+	if cfg.WatchStdin && stdin != nil {
+		go func() {
+			var buf [1]byte
+			for {
+				if _, err := stdin.Read(buf[:]); err != nil {
+					logger.Info("stdin closed; beginning graceful drain", "error", err)
+					srvHandler.BeginDrain()
+					shutdownCancel()
+					return
+				}
+			}
+		}()
+	}
+
+	if cfg.IdleExitTTL > 0 {
+		interval := idleCheckInterval(cfg.IdleExitTTL)
+		idleWG.Go(func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-shutdownCtx.Done():
+					return
+				case <-ticker.C:
+					if srvHandler.TryDrainIfIdle(cfg.IdleExitTTL) {
+						logger.Info("idle exit TTL reached; beginning graceful drain", "idle_exit_ttl", cfg.IdleExitTTL.String())
+						return
+					}
+				}
+			}
+		})
+	}
+}
+
 func idleCheckInterval(ttl time.Duration) time.Duration {
-	d := ttl / 4
-	if d > 5*time.Second {
-		d = 5 * time.Second
-	}
-	if d < 50*time.Millisecond {
-		d = 50 * time.Millisecond
-	}
-	return d
+	return min(max(ttl/4, 50*time.Millisecond), 5*time.Second)
 }

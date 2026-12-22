@@ -19,11 +19,12 @@ import (
 	"time"
 
 	"github.com/liry24/voicevox-go/internal/core"
+	"github.com/liry24/voicevox-go/internal/version"
 )
 
 const (
-	// DefaultVVMBaseURL is the default release download base URL for voicevox_vvm 0.17.1.
-	DefaultVVMBaseURL = "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1"
+	// DefaultVVMBaseURL is the default release download base URL for voicevox_vvm.
+	DefaultVVMBaseURL = "https://github.com/VOICEVOX/voicevox_vvm/releases/download/" + version.CoreVersion
 	// DefaultLazyCacheDir is the default directory for lazily downloaded .vvm files.
 	DefaultLazyCacheDir = "/var/cache/voicevox/models"
 	// DefaultLazyCacheMaxMB is the default disk cache target cap in MiB.

@@ -8,6 +8,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/liry24/voicevox-go/internal/version"
 )
 
 const (
@@ -16,6 +18,15 @@ const (
 
 	// NativeStereo is false because native synthesis outputs mono PCM.
 	NativeStereo = false
+
+	// DefaultOnnxRuntimePath is the default shared library path for voicevox_onnxruntime.
+	DefaultOnnxRuntimePath = "/usr/local/lib/libvoicevox_onnxruntime.so." + version.OnnxRuntimeVersion
+
+	// DefaultOpenJtalkDicDir is the default Open JTalk UTF-8 dictionary directory.
+	DefaultOpenJtalkDicDir = "/usr/local/share/open_jtalk_dic_utf_8-" + version.OpenJtalkDicVersion
+
+	// DefaultCPUNumThreads is the default CPU thread count for inference.
+	DefaultCPUNumThreads = 2
 )
 
 // voicevox_core result codes referenced by Go error mapping.

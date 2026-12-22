@@ -52,11 +52,6 @@ import (
 	"github.com/liry24/voicevox-go/internal/mem"
 )
 
-const (
-	defaultOnnxRuntimePath = "/usr/local/lib/libvoicevox_onnxruntime.so.1.23.2"
-	defaultCPUNumThreads   = 2
-)
-
 // Synthesizer wraps voicevox_core's VoicevoxSynthesizer with an RWMutex guarding
 // against the Rust TOCTOU race between ids_for and run_session during model unload.
 type Synthesizer struct {
@@ -76,11 +71,15 @@ var (
 func NewSynthesizer(cfg Config) (*Synthesizer, error) {
 	ortPath := cfg.OnnxRuntimePath
 	if ortPath == "" {
-		ortPath = defaultOnnxRuntimePath
+		ortPath = DefaultOnnxRuntimePath
+	}
+	dicDir := cfg.OpenJtalkDicDir
+	if dicDir == "" {
+		dicDir = DefaultOpenJtalkDicDir
 	}
 	threads := cfg.CPUNumThreads
 	if threads == 0 {
-		threads = defaultCPUNumThreads
+		threads = DefaultCPUNumThreads
 	}
 
 	cOrtPath := C.CString(ortPath)
@@ -94,12 +93,12 @@ func NewSynthesizer(cfg Config) (*Synthesizer, error) {
 		return nil, fmt.Errorf("load onnxruntime (%s): %w", ortPath, resultError(rc))
 	}
 
-	cDicDir := C.CString(cfg.OpenJtalkDicDir)
+	cDicDir := C.CString(dicDir)
 	defer C.free(unsafe.Pointer(cDicDir))
 
 	var ojt *C.struct_OpenJtalkRc
 	if rc := C.voicevox_open_jtalk_rc_new(cDicDir, &ojt); rc != C.VOICEVOX_RESULT_OK {
-		return nil, fmt.Errorf("load open_jtalk dict (%s): %w", cfg.OpenJtalkDicDir, resultError(rc))
+		return nil, fmt.Errorf("load open_jtalk dict (%s): %w", dicDir, resultError(rc))
 	}
 
 	initOpts := C.voicevox_make_default_initialize_options()
