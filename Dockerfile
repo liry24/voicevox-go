@@ -24,13 +24,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && echo "${VVM_TERMS_SHA256}  /out/licenses/TERMS.txt" | sha256sum -c -
 
 # ------------------------------------------------------------------------------
-# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.2)
+# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.3)
 # ------------------------------------------------------------------------------
 FROM debian:trixie-slim AS libs-downloader
 
-ARG CORE_VERSION=v0.17.1-liry.2
-ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.2/voicevox_core-linux-x64-v0.17.1-liry.2.tar.gz"
-ARG CORE_SHA256="399e89a23ed5740aee0d715558a2dc8fc6498e753e4b5e39998251da87d25322"
+ARG CORE_VERSION=v0.17.1-liry.3
+ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.3/voicevox_core-linux-x64-v0.17.1-liry.3.tar.gz"
+ARG CORE_SHA256="cae1c215f6d480e8cab3b4d403f59d31d2491ac970bcab18068ba5614c2f1a1a"
 
 ENV ORT_URL="https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz"
 ENV ORT_SHA256="0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb"
@@ -130,7 +130,7 @@ COPY --from=libs-downloader /out/licenses/ONNXRUNTIME_TERMS.txt /usr/share/licen
 COPY --from=libs-downloader /out/licenses/VOICEVOX_CORE_LICENSE /usr/share/licenses/voicevox-go/VOICEVOX_CORE_LICENSE
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/voicevox-go/
 
-# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.2)
+# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.3)
 COPY --from=libs-downloader /out/lib/ /usr/local/lib/
 RUN ldconfig
 
@@ -141,7 +141,7 @@ COPY --from=vvm-downloader /out/models/ /var/lib/voicevox/models/
 COPY --from=builder /out/voicevox-go /usr/local/bin/voicevox-go
 
 ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
-    MALLOC_CONF="dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2" \
+    MALLOC_CONF="background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:0,narenas:2" \
     GOMEMLIMIT=128MiB \
     VV_ONNXRUNTIME_PATH=/usr/local/lib/libvoicevox_onnxruntime.so.1.23.2 \
     VV_OPEN_JTALK_DIC_DIR=/usr/local/share/open_jtalk_dic_utf_8-1.11 \
@@ -149,13 +149,15 @@ ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
     VV_CPU_NUM_THREADS=2 \
     VV_HOST="" \
     VV_CORE_ORT_ARENA=disabled \
-    VV_CORE_ARENA_SHRINK=true \
     VV_CORE_GLOBAL_THREADS=2 \
     VV_CORE_TALK_ONLY=true \
     VV_CORE_LAZY_JTALK=true \
     VV_CORE_PURGE_JTALK_ON_EMPTY=true \
     VV_CORE_DECODE_CHUNK_FRAMES=250 \
-    VV_CORE_PURGE_ALLOCATOR=true
+    VV_CORE_PURGE_ALLOCATOR=true \
+    VV_CORE_MMAP_VVM=true \
+    VV_CORE_ORT_MEM_PATTERN=true \
+    VV_CORE_ORT_FLUSH_TO_ZERO=true
 
 USER voicevox
 EXPOSE 50021
