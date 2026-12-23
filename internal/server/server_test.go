@@ -567,6 +567,23 @@ func TestV1TTSRenderPCMFallbackToSynthesis(t *testing.T) {
 	if len(body) == 0 {
 		t.Fatal("expected non-empty length_prefixed_opus fallback output")
 	}
+
+	// WAV output also falls back to Synthesis when RenderPCM returns ErrStyleNotFound.
+	wavResp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":3,"output_format":"wav"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wavBody, _ := io.ReadAll(wavResp.Body)
+	wavResp.Body.Close()
+	if wavResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/tts wav fallback status = %d body = %s", wavResp.StatusCode, string(wavBody))
+	}
+	if eng.synthesisCalls != 2 {
+		t.Fatalf("expected 2 Synthesis fallback calls after wav, got %d", eng.synthesisCalls)
+	}
+	if pcm, sr, ch, bps, err := audio.ExtractPCMFromWAV(wavBody); err != nil || sr != 24000 || ch != 1 || bps != 16 || len(pcm) != 1000 {
+		t.Fatalf("unexpected wav fallback output: sr=%d ch=%d bps=%d len=%d err=%v", sr, ch, bps, len(pcm), err)
+	}
 }
 
 func TestV1TTSDomainBranching(t *testing.T) {
@@ -603,14 +620,32 @@ func TestV1TTSDomainBranching(t *testing.T) {
 		t.Fatalf("talk+opus: status=%d render=%d syn=%d", resp.StatusCode, eng.renderPCMCalls, eng.synthesisCalls)
 	}
 
-	// 3. streaming_talk + wav -> Synthesis
+	// 3. streaming_talk + wav -> RenderPCM directly (no WAV unwrap/rewrap)
 	resp, err = http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"あ","style_id":3,"output_format":"wav"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
+	wavStreamTalk, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || eng.renderPCMCalls != 1 || eng.synthesisCalls != 2 {
+	if resp.StatusCode != http.StatusOK || eng.renderPCMCalls != 2 || eng.synthesisCalls != 1 {
 		t.Fatalf("streaming_talk+wav: status=%d render=%d syn=%d", resp.StatusCode, eng.renderPCMCalls, eng.synthesisCalls)
+	}
+
+	// 4. talk + wav -> Synthesis
+	resp, err = http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"あ","style_id":4,"output_format":"wav"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wavTalk, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || eng.renderPCMCalls != 2 || eng.synthesisCalls != 2 {
+		t.Fatalf("talk+wav: status=%d render=%d syn=%d", resp.StatusCode, eng.renderPCMCalls, eng.synthesisCalls)
+	}
+	if !bytes.Equal(wavStreamTalk, wavTalk) {
+		t.Fatalf("WAV output mismatch between RenderPCM (%d bytes) and Synthesis (%d bytes)", len(wavStreamTalk), len(wavTalk))
+	}
+	if pcm, sr, ch, bps, err := audio.ExtractPCMFromWAV(wavStreamTalk); err != nil || sr != 24000 || ch != 1 || bps != 16 || len(pcm) != 1000 {
+		t.Fatalf("unexpected wav output metadata: sr=%d ch=%d bps=%d len=%d err=%v", sr, ch, bps, len(pcm), err)
 	}
 }
 
@@ -934,12 +969,23 @@ func TestServerBorrowedEngineAndPreSerializedSpeakers(t *testing.T) {
 		t.Fatalf("POST /synthesis = %d, synthWithCalls=%d", synRec.Code, eng.synthWithCalls)
 	}
 
-	// 3. /v1/tts uses BorrowedEngine.RenderPCMWith.
+	// 3. /v1/tts (length_prefixed_opus) uses BorrowedEngine.RenderPCMWith.
 	ttsReq := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(`{"text":"テストです。","style_id":3,"output_format":"length_prefixed_opus"}`))
 	ttsRec := httptest.NewRecorder()
 	srv.ServeHTTP(ttsRec, ttsReq)
 	if ttsRec.Code != http.StatusOK || eng.renderWithCalls != 1 {
 		t.Fatalf("POST /v1/tts = %d, renderWithCalls=%d, body=%s", ttsRec.Code, eng.renderWithCalls, ttsRec.Body.String())
+	}
+
+	// 4. /v1/tts (wav) also uses BorrowedEngine.RenderPCMWith directly instead of SynthesisWith.
+	wavReq := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(`{"text":"テストです。","style_id":3,"output_format":"wav"}`))
+	wavRec := httptest.NewRecorder()
+	srv.ServeHTTP(wavRec, wavReq)
+	if wavRec.Code != http.StatusOK || eng.renderWithCalls != 2 || eng.synthWithCalls != 1 {
+		t.Fatalf("POST /v1/tts wav = %d, renderWithCalls=%d synthWithCalls=%d", wavRec.Code, eng.renderWithCalls, eng.synthWithCalls)
+	}
+	if pcm, sr, ch, bps, err := audio.ExtractPCMFromWAV(wavRec.Body.Bytes()); err != nil || sr != 24000 || ch != 1 || bps != 16 || len(pcm) != 1000 {
+		t.Fatalf("unexpected wav output: sr=%d ch=%d bps=%d len=%d err=%v", sr, ch, bps, len(pcm), err)
 	}
 }
 

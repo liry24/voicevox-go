@@ -44,6 +44,7 @@ import "C"
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"runtime"
 	"sync"
@@ -60,8 +61,9 @@ type Synthesizer struct {
 }
 
 var (
-	_ Engine         = (*Synthesizer)(nil)
-	_ BorrowedEngine = (*Synthesizer)(nil)
+	_ Engine             = (*Synthesizer)(nil)
+	_ BorrowedEngine     = (*Synthesizer)(nil)
+	_ StreamingPCMEngine = (*Synthesizer)(nil)
 )
 
 // NewSynthesizer loads ONNX Runtime (process singleton), opens the Open JTalk dictionary,
@@ -309,6 +311,33 @@ func (s *Synthesizer) RenderPCM(audioQueryJSON []byte, styleID uint32, enableInt
 // RenderPCMWith computes intermediate audio features and lends raw 24 kHz 16-bit LE mono PCM
 // directly to fn without copying. Callers MUST NOT retain references to pcm after fn returns.
 func (s *Synthesizer) RenderPCMWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error {
+	return s.RenderPCMStreamWith(context.Background(), audioQueryJSON, styleID, enableInterrogativeUpspeak, 0, 0, func(pcm []byte, _ bool) error {
+		return fn(pcm)
+	})
+}
+
+// RenderPCMStreamWith computes VoicevoxAudioFeature once and progressively renders
+// [pos, end) frame slices (using firstChunkFrames on the first slice if > 0, and
+// nextChunkFrames on subsequent slices) into raw 24 kHz 16-bit LE mono PCM,
+// lending each C-allocated output buffer directly to fn without copying.
+// lastSlice is true on the final slice for the AudioQuery.
+// Callers MUST NOT retain references to pcm after fn returns.
+func (s *Synthesizer) RenderPCMStreamWith(
+	ctx context.Context,
+	audioQueryJSON []byte,
+	styleID uint32,
+	enableInterrogativeUpspeak bool,
+	firstChunkFrames int,
+	nextChunkFrames int,
+	fn func(pcm []byte, lastSlice bool) error,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	qBuf := nulTerminatedBytes(audioQueryJSON)
 	cQuery := (*C.char)(unsafe.Pointer(&qBuf[0]))
 
@@ -324,22 +353,74 @@ func (s *Synthesizer) RenderPCMWith(audioQueryJSON []byte, styleID uint32, enabl
 	var feat *C.struct_VoicevoxAudioFeature
 	rc := C.voicevox_synthesizer_create_audio_feature(s.synth, cQuery, C.VoicevoxStyleId(styleID), opts, &feat)
 	runtime.KeepAlive(qBuf)
-	if rc != C.VOICEVOX_RESULT_OK {
-		s.synthMu.RUnlock()
-		return resultError(rc)
-	}
-
-	slice := C.voicevox_audio_feature_slice_new(feat, C.bool(true), C.bool(false))
-	var outLen C.uintptr_t
-	var outPCM *C.uint8_t
-	rc = C.voicevox_synthesizer_render(s.synth, slice, &outLen, &outPCM)
-	C.voicevox_audio_feature_delete(feat)
 	s.synthMu.RUnlock()
 
 	if rc != C.VOICEVOX_RESULT_OK {
 		return resultError(rc)
 	}
-	return borrowAndFreeVoicevoxBytes(outPCM, outLen, fn)
+	if feat == nil {
+		return fmt.Errorf("create_audio_feature returned NULL")
+	}
+	defer C.voicevox_audio_feature_delete(feat)
+
+	totalFrames := int(C.voicevox_audio_feature_len(feat))
+	if totalFrames == 0 {
+		return fn(nil, true)
+	}
+
+	for pos := 0; pos < totalFrames; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		step := nextChunkFrames
+		if pos == 0 && firstChunkFrames > 0 {
+			step = firstChunkFrames
+		}
+		if step <= 0 {
+			step = totalFrames - pos
+		}
+		end := pos + step
+		if end > totalFrames {
+			end = totalFrames
+		}
+		lastSlice := end >= totalFrames
+
+		var slice C.struct_VoicevoxAudioFeatureSlice
+		if rc := C.voicevox_audio_feature_slice(
+			feat,
+			C.uintptr_t(pos),
+			C.uintptr_t(end),
+			C.bool(false),
+			C.bool(true),
+			C.bool(false),
+			&slice,
+		); rc != C.VOICEVOX_RESULT_OK {
+			return resultError(rc)
+		}
+
+		s.synthMu.RLock()
+		if s.closed {
+			s.synthMu.RUnlock()
+			return ErrClosed
+		}
+		var outLen C.uintptr_t
+		var outPCM *C.uint8_t
+		rc = C.voicevox_synthesizer_render(s.synth, slice, &outLen, &outPCM)
+		s.synthMu.RUnlock()
+
+		if rc != C.VOICEVOX_RESULT_OK {
+			return resultError(rc)
+		}
+		if err := borrowAndFreeVoicevoxBytes(outPCM, outLen, func(pcm []byte) error {
+			return fn(pcm, lastSlice)
+		}); err != nil {
+			return err
+		}
+		pos = end
+	}
+
+	return nil
 }
 
 // Close releases the synthesizer and OpenJtalkRc resources. The ONNX Runtime singleton is never freed.

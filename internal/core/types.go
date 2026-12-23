@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -137,6 +138,23 @@ type Engine interface {
 type BorrowedEngine interface {
 	SynthesisWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(wav []byte) error) error
 	RenderPCMWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error
+}
+
+// StreamingPCMEngine is an optional Engine extension that computes VoicevoxAudioFeature once
+// and progressively renders [pos, end) frame slices into raw 24 kHz 16-bit LE mono PCM,
+// lending each C-allocated output buffer directly to fn without copying.
+// lastSlice is true on the final slice for the AudioQuery.
+// Callers MUST NOT retain references to pcm after fn returns.
+type StreamingPCMEngine interface {
+	RenderPCMStreamWith(
+		ctx context.Context,
+		audioQueryJSON []byte,
+		styleID uint32,
+		enableInterrogativeUpspeak bool,
+		firstChunkFrames int,
+		nextChunkFrames int,
+		fn func(pcm []byte, lastSlice bool) error,
+	) error
 }
 
 // ApplyAudioQueryOverrides patches AudioQuery JSON with non-nil overrides and enforces native 24 kHz mono output.

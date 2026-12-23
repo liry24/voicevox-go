@@ -21,6 +21,14 @@ const (
 	// DefaultMaxTextRunes caps total input text runes accepted by /v1/tts.
 	DefaultMaxTextRunes = 1000
 
+	// FirstStreamChunkFrames is the frame budget (~0.41 s at 93.75 fps) for the very first
+	// slice of a streaming /v1/tts response to minimize TTFB while filling jitter buffers.
+	FirstStreamChunkFrames = 38
+
+	// NextStreamChunkFrames is the frame budget (~2.01 s at 93.75 fps) for subsequent slices
+	// of a streaming /v1/tts response, bounding vocoder overlap overhead and peak RAM.
+	NextStreamChunkFrames = 188
+
 	// FormatLengthPrefixedOpus returns buffered 4-byte LE length-prefixed Opus frames.
 	FormatLengthPrefixedOpus = "length_prefixed_opus"
 	// FormatWAV returns a 24 kHz 16-bit LE mono RIFF/WAVE payload.
@@ -190,13 +198,15 @@ func validateScales(speed, pitch, intonation, volume, pre, post float64) error {
 }
 
 type chunkSynthFn func(ctx context.Context, i int, chunk string, fn func(pcm []byte) error) error
+type chunkStreamSynthFn func(ctx context.Context, i int, chunk string, fn func(pcm []byte, lastSlice bool) error) error
+type chunkQueryFn func(ctx context.Context, i int, chunk string) ([]byte, error)
 
-func (s *Service) acquireAndPrepare(ctx context.Context, req Request) (*pool.Lease, *Metrics, chunkSynthFn, error) {
+func (s *Service) prepareSynthesis(ctx context.Context, req Request) (*pool.Lease, *Metrics, bool, chunkQueryFn, error) {
 	loadStart := time.Now()
 	lease, err := s.pool.Acquire(ctx, req.StyleID)
 	loadMs := time.Since(loadStart).Milliseconds()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, false, nil, err
 	}
 	metrics := &Metrics{
 		LoadMs:  loadMs,
@@ -204,22 +214,22 @@ func (s *Service) acquireAndPrepare(ctx context.Context, req Request) (*pool.Lea
 		ModelID: lease.ModelID.String(),
 	}
 
-	useRenderPCM := req.OutputFormat == FormatLengthPrefixedOpus && s.catalog.StyleType(req.StyleID) == "streaming_talk"
+	useRenderPCM := s.catalog.StyleType(req.StyleID) == "streaming_talk"
 	zero := 0.0
 	speed, pitch, intonation, volume := req.SpeedScale, req.PitchScale, req.IntonationScale, req.VolumeScale
 	prePhoneme, postPhoneme := req.PrePhonemeLength, req.PostPhonemeLength
 	chunks := req.Chunks
 	styleID := req.StyleID
 
-	synthChunkWith := func(cctx context.Context, i int, chunk string, fn func(pcm []byte) error) error {
+	buildChunkQuery := func(cctx context.Context, i int, chunk string) ([]byte, error) {
 		if err := cctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		qStart := time.Now()
 		queryJSON, err := s.engine.CreateAudioQuery(chunk, styleID)
 		if err != nil {
 			metrics.QueryNs.Add(time.Since(qStart).Nanoseconds())
-			return err
+			return nil, err
 		}
 
 		chunkPre := &zero
@@ -241,10 +251,28 @@ func (s *Service) acquireAndPrepare(ctx context.Context, req Request) (*pool.Lea
 		})
 		metrics.QueryNs.Add(time.Since(qStart).Nanoseconds())
 		if err != nil {
-			return fmt.Errorf("patch audio_query: %w", err)
+			return nil, fmt.Errorf("patch audio_query: %w", err)
 		}
 
 		if err := cctx.Err(); err != nil {
+			return nil, err
+		}
+		return patched, nil
+	}
+
+	return lease, metrics, useRenderPCM, buildChunkQuery, nil
+}
+
+func (s *Service) acquireAndPrepare(ctx context.Context, req Request) (*pool.Lease, *Metrics, chunkSynthFn, error) {
+	lease, metrics, useRenderPCM, buildChunkQuery, err := s.prepareSynthesis(ctx, req)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	styleID := req.StyleID
+
+	synthChunkWith := func(cctx context.Context, i int, chunk string, fn func(pcm []byte) error) error {
+		patched, err := buildChunkQuery(cctx, i, chunk)
+		if err != nil {
 			return err
 		}
 
@@ -271,6 +299,62 @@ func (s *Service) acquireAndPrepare(ctx context.Context, req Request) (*pool.Lea
 	}
 
 	return lease, metrics, synthChunkWith, nil
+}
+
+func (s *Service) acquireAndPrepareStream(ctx context.Context, req Request) (*pool.Lease, *Metrics, chunkStreamSynthFn, error) {
+	lease, metrics, useRenderPCM, buildChunkQuery, err := s.prepareSynthesis(ctx, req)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	styleID := req.StyleID
+
+	synthChunkStreamWith := func(cctx context.Context, i int, chunk string, fn func(pcm []byte, lastSlice bool) error) error {
+		patched, err := buildChunkQuery(cctx, i, chunk)
+		if err != nil {
+			return err
+		}
+
+		firstFrames := NextStreamChunkFrames
+		if i == 0 {
+			firstFrames = FirstStreamChunkFrames
+		}
+
+		sStart := time.Now()
+		emitted := false
+		validateAndCall := func(pcm []byte, lastSlice bool) error {
+			emitted = true
+			metrics.SynthNs.Add(time.Since(sStart).Nanoseconds())
+			if len(pcm)%2 != 0 {
+				return &DecodeError{Msg: fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm))}
+			}
+			metrics.PCMBytes.Add(int64(len(pcm)))
+			cbErr := fn(pcm, lastSlice)
+			sStart = time.Now()
+			return cbErr
+		}
+
+		if useRenderPCM {
+			err = s.renderPCMStreamWith(cctx, patched, styleID, firstFrames, NextStreamChunkFrames, validateAndCall)
+			if !emitted && errors.Is(err, core.ErrStyleNotFound) {
+				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
+				metrics.SynthNs.Add(time.Since(sStart).Nanoseconds())
+				sStart = time.Now()
+				err = s.synthesizePCMWith(patched, styleID, func(pcm []byte) error {
+					return validateAndCall(pcm, true)
+				})
+			}
+		} else {
+			err = s.synthesizePCMWith(patched, styleID, func(pcm []byte) error {
+				return validateAndCall(pcm, true)
+			})
+		}
+		if !emitted || err != nil {
+			metrics.SynthNs.Add(time.Since(sStart).Nanoseconds())
+		}
+		return err
+	}
+
+	return lease, metrics, synthChunkStreamWith, nil
 }
 
 // SynthesizeBuffered synthesizes all chunks into a single WAV (single-copy with 44-byte header
@@ -352,8 +436,9 @@ func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, 
 }
 
 type chunkResult struct {
-	buf *[]byte
-	err error
+	buf   *[]byte
+	err   error
+	final bool
 }
 
 func (r chunkResult) pcmBytes() []byte {
@@ -363,8 +448,8 @@ func (r chunkResult) pcmBytes() []byte {
 	return *r.buf
 }
 
-// StreamOpus runs depth-1 prefetched synthesis and Opus encoding.
-// Chunk 0 is synthesized and encoded BEFORE onStart is invoked so callers can still emit
+// StreamOpus runs depth-1 prefetched synthesis and Opus encoding with adaptive intra-clause slicing.
+// Slice 0 is synthesized and encoded BEFORE onStart is invoked so callers can still emit
 // HTTP error responses pre-commit. Once onStart returns nil, committed is true and any
 // subsequent non-ErrClientWrite error signals a post-commit producer/encoder failure.
 func (s *Service) StreamOpus(
@@ -373,37 +458,44 @@ func (s *Service) StreamOpus(
 	onStart func(singleChunk bool, metrics *Metrics) error,
 	onChunk func(opusBytes []byte) error,
 ) (committed bool, metrics *Metrics, err error) {
-	lease, metrics, synthChunkWith, err := s.acquireAndPrepare(ctx, req)
+	lease, metrics, synthChunkStreamWith, err := s.acquireAndPrepareStream(ctx, req)
 	if err != nil {
 		return false, nil, err
 	}
 
-	singleChunk := len(req.Chunks) == 1
 	pipeCtx, pipeCancel := context.WithCancel(ctx)
 	ch := make(chan chunkResult, 1)
 	done := make(chan struct{})
 
-	// Depth-1 prefetch producer overlaps synthesis of chunk i+1 with Opus encode/write of chunk i.
+	// Depth-1 prefetch producer overlaps synthesis of slice k+1 with Opus encode/write of slice k.
 	go func() {
 		defer close(done)
 		defer close(ch)
 		defer lease.Release()
 		for i, chunk := range req.Chunks {
-			var owned *[]byte
-			synthErr := synthChunkWith(pipeCtx, i, chunk, func(pcm []byte) error {
+			isLastChunk := i == len(req.Chunks)-1
+			synthErr := synthChunkStreamWith(pipeCtx, i, chunk, func(pcm []byte, lastSlice bool) error {
+				var owned *[]byte
 				if len(pcm) > 0 {
 					owned = getStreamPCMBuf(len(pcm))
 					copy(*owned, pcm)
 				}
-				return nil
+				select {
+				case ch <- chunkResult{buf: owned, final: isLastChunk && lastSlice}:
+					return nil
+				case <-pipeCtx.Done():
+					putStreamPCMBuf(owned)
+					return pipeCtx.Err()
+				}
 			})
-			select {
-			case ch <- chunkResult{buf: owned, err: synthErr}:
-			case <-pipeCtx.Done():
-				putStreamPCMBuf(owned)
-				return
-			}
 			if synthErr != nil {
+				if pipeCtx.Err() != nil {
+					return
+				}
+				select {
+				case ch <- chunkResult{err: synthErr}:
+				case <-pipeCtx.Done():
+				}
 				return
 			}
 		}
@@ -425,6 +517,8 @@ func (s *Service) StreamOpus(
 		putStreamPCMBuf(first.buf)
 		return false, metrics, first.err
 	}
+
+	singleChunk := first.final
 
 	enc, err := s.opusPool.Acquire(req.OpusBitrate)
 	if err != nil {
@@ -497,6 +591,22 @@ func (s *Service) StreamOpus(
 		}
 	}
 	return true, metrics, nil
+}
+
+func (s *Service) renderPCMStreamWith(
+	ctx context.Context,
+	patched []byte,
+	styleID uint32,
+	firstChunkFrames int,
+	nextChunkFrames int,
+	fn func(pcm []byte, lastSlice bool) error,
+) error {
+	if se, ok := s.engine.(core.StreamingPCMEngine); ok {
+		return se.RenderPCMStreamWith(ctx, patched, styleID, true, firstChunkFrames, nextChunkFrames, fn)
+	}
+	return s.renderPCMWith(patched, styleID, func(pcm []byte) error {
+		return fn(pcm, true)
+	})
 }
 
 func (s *Service) renderPCMWith(patched []byte, styleID uint32, fn func(pcm []byte) error) error {
