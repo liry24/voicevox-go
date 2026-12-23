@@ -219,7 +219,7 @@ jobs:
           test ! -e "${sock_dir}/vv-idle.sock"
 
   ci-ok:
-    if: always()
+    if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') }}
     needs: [test, docker-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 15
