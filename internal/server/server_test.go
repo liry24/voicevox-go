@@ -1351,3 +1351,83 @@ func TestV1TTSMetricsHeadersAndTrailers(t *testing.T) {
 		t.Fatalf("stream-multi X-VV-Audio-Ms trailer = %q, want 41", got)
 	}
 }
+
+type fakeServerClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeServerClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeServerClock) AfterFunc(d time.Duration, f func()) pool.Timer {
+	return time.AfterFunc(d, f)
+}
+
+func (c *fakeServerClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func TestIdleActivityExemptsProbesAndUnauthorized(t *testing.T) {
+	clk := &fakeServerClock{now: time.Unix(1750000000, 0).UTC()}
+
+	var shutdownCalls atomic.Int32
+	env := newTestServer(t,
+		withAPIKey("secret-token"),
+		withPoolConfig(func(pc *pool.Config) {
+			pc.Clock = clk
+		}),
+		func(c *testServerCfg) {
+			c.clock = clk.Now
+			c.onShutdown = func() { shutdownCalls.Add(1) }
+		},
+	)
+
+	// Advance past idle TTL while hitting read-only probes and rejected unauthorized requests.
+	clk.Advance(25 * time.Second)
+
+	for _, path := range []string{"/health", "/version"} {
+		resp, err := http.Get(env.ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+	}
+
+	reqStatus, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/v1/status", nil)
+	reqStatus.Header.Set("Authorization", "Bearer secret-token")
+	respStatus, err := http.DefaultClient.Do(reqStatus)
+	if err != nil {
+		t.Fatalf("GET /v1/status: %v", err)
+	}
+	respStatus.Body.Close()
+	if respStatus.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/status status = %d, want 200", respStatus.StatusCode)
+	}
+
+	// Unauthorized request must NOT extend idle lifetime.
+	resp401, err := http.Post(env.ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"x","style_id":3}`))
+	if err != nil {
+		t.Fatalf("unauthorized POST /v1/tts: %v", err)
+	}
+	resp401.Body.Close()
+	if resp401.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized POST /v1/tts status = %d, want 401", resp401.StatusCode)
+	}
+
+	// None of the above should have refreshed lastActive -> TryDrainIfIdle(20s) must succeed.
+	if !env.srv.TryDrainIfIdle(20 * time.Second) {
+		t.Fatal("expected TryDrainIfIdle to succeed after probes and 401 responses")
+	}
+	if shutdownCalls.Load() != 1 {
+		t.Fatalf("expected OnShutdown called once, got %d", shutdownCalls.Load())
+	}
+}

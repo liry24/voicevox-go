@@ -10,7 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/liry24/voicevox-go/internal/mem"
 )
+
+const downloadEvictWindowBytes int64 = 8 * 1024 * 1024 // flush+evict every 8 MiB to cap cgroup page-cache spikes
 
 type downloadJob struct {
 	done chan struct{}
@@ -98,7 +102,7 @@ func (s *ModelStore) downloadAndVerify(rec VVMRecord) (string, error) {
 
 	hasher := sha256.New()
 	limited := io.LimitReader(resp.Body, s.maxDownloadBytes+1)
-	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
+	written, err := copyAndEvictPageCache(tmpFile, hasher, limited, downloadEvictWindowBytes)
 	if err != nil {
 		return "", fmt.Errorf("write temp file for %s: %w", rec.FileName, err)
 	}
@@ -108,6 +112,11 @@ func (s *ModelStore) downloadAndVerify(rec VVMRecord) (string, error) {
 	if rec.SizeBytes > 0 && written != rec.SizeBytes {
 		return "", fmt.Errorf("download %s size mismatch: got %d, want %d", rec.FileName, written, rec.SizeBytes)
 	}
+
+	// Ensure all remaining dirty bytes are flushed to backing storage and evicted from
+	// Linux page cache before closing/renaming so subsequent LoadVoiceModel / DropPageCache
+	// never leaves ~60 MiB of downloaded VVM pages stuck in cgroup memory.current.
+	_ = mem.FlushAndDropPageCache(tmpFile, 0, 0)
 
 	if err := tmpFile.Close(); err != nil {
 		tmpFile = nil
@@ -138,4 +147,33 @@ func (s *ModelStore) downloadAndVerify(rec VVMRecord) (string, error) {
 	}
 	s.logger.Info("downloaded lazy VVM", "file", rec.FileName, "size_bytes", written, "sha256", sum)
 	return finalPath, nil
+}
+
+func copyAndEvictPageCache(dst *os.File, hasher io.Writer, src io.Reader, windowBytes int64) (int64, error) {
+	buf := make([]byte, 64*1024)
+	var (
+		total        int64
+		flushedUntil int64
+	)
+	for {
+		nr, rErr := src.Read(buf)
+		if nr > 0 {
+			chunk := buf[:nr]
+			if _, wErr := dst.Write(chunk); wErr != nil {
+				return total, wErr
+			}
+			_, _ = hasher.Write(chunk)
+			total += int64(nr)
+			if windowBytes > 0 && total-flushedUntil >= windowBytes {
+				_ = mem.FlushAndDropPageCache(dst, flushedUntil, total-flushedUntil)
+				flushedUntil = total
+			}
+		}
+		if rErr != nil {
+			if rErr == io.EOF {
+				return total, nil
+			}
+			return total, rErr
+		}
+	}
 }
