@@ -275,6 +275,8 @@ type StatusSnapshot struct {
 	Loads               uint64       `json:"loads"`
 	Reloads             uint64       `json:"reloads"`
 	Evictions           uint64       `json:"evictions"`
+	CapacityEvictions   uint64       `json:"capacity_evictions"`
+	IdleExpirations     uint64       `json:"idle_expirations"`
 	ExplicitUnloads     uint64       `json:"explicit_unloads"`
 	SkippedPoolBusy     uint64       `json:"skipped_pool_busy"`
 	Slots               []SlotStatus `json:"slots"`
@@ -454,12 +456,14 @@ type Pool struct {
 	slotNotify    chan struct{}
 	closed        bool
 
-	hits            uint64
-	loads           uint64
-	reloads         uint64
-	evictions       uint64
-	explicitUnloads uint64
-	skippedPoolBusy uint64
+	hits              uint64
+	loads             uint64
+	reloads           uint64
+	evictions         uint64
+	capacityEvictions uint64
+	idleExpirations   uint64
+	explicitUnloads   uint64
+	skippedPoolBusy   uint64
 }
 
 // New constructs a Pool with the provided catalog, model loader, reclaimer, and configuration.
@@ -569,6 +573,7 @@ func (p *Pool) reclaimMemory(mode reclaimMode) {
 type finishUnloadOpts struct {
 	logMsg         string
 	explicit       bool
+	idleExpiration bool
 	clearPending   bool
 	resetFullTimer bool
 	skipNotify     bool
@@ -582,6 +587,11 @@ func (p *Pool) finishUnload(id core.ModelID, ch chan struct{}, unloadErr error, 
 			p.explicitUnloads++
 		} else {
 			p.evictions++
+			if opts.idleExpiration {
+				p.idleExpirations++
+			} else {
+				p.capacityEvictions++
+			}
 		}
 		p.promoteBurstSlotsLocked(p.opts.Clock.Now())
 		p.updateLastIdleLocked()
@@ -1067,6 +1077,10 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 	}
 }
 
+// projectedBurstSlotRSSMB estimates the steady RSS headroom required to load one additional
+// VVM slot so burst admission does not overshoot MaxRSSMB by a full model footprint.
+const projectedBurstSlotRSSMB = 90.0
+
 func (p *Pool) rssAllowsBurst() bool {
 	p.mu.Lock()
 	maxRSS := p.policy.MaxRSSMB
@@ -1078,7 +1092,7 @@ func (p *Pool) rssAllowsBurst() bool {
 	if err != nil || rss <= 0 {
 		return true
 	}
-	return rss <= float64(maxRSS)
+	return rss+projectedBurstSlotRSSMB <= float64(maxRSS)
 }
 
 func (p *Pool) releaseLease(modelID core.ModelID) {
@@ -1341,6 +1355,8 @@ func (p *Pool) Status() StatusSnapshot {
 		Loads:               p.loads,
 		Reloads:             p.reloads,
 		Evictions:           p.evictions,
+		CapacityEvictions:   p.capacityEvictions,
+		IdleExpirations:     p.idleExpirations,
 		ExplicitUnloads:     p.explicitUnloads,
 		SkippedPoolBusy:     p.skippedPoolBusy,
 		Slots:               slotStatuses,
@@ -1552,6 +1568,7 @@ func (p *Pool) expireSlot(modelID core.ModelID, gen uint64) {
 	}
 	p.finishUnload(modelID, ch, err, finishUnloadOpts{
 		logMsg:         "failed to expire VVM",
+		idleExpiration: true,
 		resetFullTimer: true,
 	})
 }

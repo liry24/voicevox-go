@@ -303,6 +303,25 @@ func TestPoolElasticBurstAndRSSSuppression(t *testing.T) {
 	if st.Evictions != 2 {
 		t.Fatalf("expected 2 total evictions, got %d", st.Evictions)
 	}
+	if st.IdleExpirations != 1 || st.CapacityEvictions != 1 {
+		t.Fatalf("expected 1 idle expiration and 1 capacity eviction, got idle=%d capacity=%d", st.IdleExpirations, st.CapacityEvictions)
+	}
+
+	// Headroom check: even when RSS <= MaxRSSMB (2350 <= 2400), RSS + projectedBurstSlotRSSMB (90) > 2400
+	// must suppress bursting into a 2nd slot instead of overshooting MaxRSSMB.
+	reclaimer.rssMB.Store(2350)
+	lease2, err := p.Acquire(ctx, 2)
+	if err != nil {
+		t.Fatalf("Acquire(2) near MaxRSSMB headroom: %v", err)
+	}
+	lease2.Release()
+	st = p.Status()
+	if st.LoadedSlots != 1 {
+		t.Fatalf("expected RSS headroom check to keep 1 slot, got %d", st.LoadedSlots)
+	}
+	if st.CapacityEvictions != 2 || st.IdleExpirations != 1 || st.Evictions != 3 {
+		t.Fatalf("unexpected eviction breakdown after headroom eviction: %+v", st)
+	}
 }
 
 func TestPoolMinDwellAndPrewarmSemantics(t *testing.T) {

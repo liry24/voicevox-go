@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/liry24/voicevox-go/internal/mem"
 )
 
 const (
@@ -157,6 +159,7 @@ func verifyCachedFileOnDisk(path string, rec VVMRecord) (os.FileInfo, error) {
 	if _, err := io.CopyBuffer(h, f, *bufPtr); err != nil {
 		return nil, err
 	}
+	_ = mem.DropFilePageCache(f)
 	sum := hex.EncodeToString(h.Sum(nil))
 	if sum != strings.ToLower(rec.SHA256) {
 		return nil, fmt.Errorf("sha256 mismatch: got %s, want %s", sum, strings.ToLower(rec.SHA256))

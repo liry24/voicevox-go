@@ -40,20 +40,31 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		s.inFlight++
 		s.stateMu.Unlock()
 
+		shouldTouchActivity := false
 		defer func() {
 			s.stateMu.Lock()
 			s.inFlight--
-			s.lastActive = s.now()
+			if shouldTouchActivity {
+				s.lastActive = s.now()
+			}
 			s.stateMu.Unlock()
 		}()
 
-		isPublicProbe := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		isReadOnlyMethod := r.Method == http.MethodGet || r.Method == http.MethodHead
+		isPublicProbe := isReadOnlyMethod &&
 			(r.URL.Path == "/version" || r.URL.Path == "/health")
 		if s.apiKey != "" && !isPublicProbe {
 			if !s.authorize(r.Header.Get("Authorization")) {
 				writeJSONError(rw, http.StatusUnauthorized, "unauthorized")
 				return
 			}
+		}
+
+		// Do not let read-only observability probes (/health, /version, /v1/status)
+		// or rejected unauthorized requests extend VV_IDLE_EXIT_TTL.
+		isObservabilityProbe := isPublicProbe || (isReadOnlyMethod && r.URL.Path == "/v1/status")
+		if !isObservabilityProbe {
+			shouldTouchActivity = true
 		}
 
 		next.ServeHTTP(rw, r)
