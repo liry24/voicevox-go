@@ -68,7 +68,7 @@ var (
 	_ core.StreamingPCMEngine = (*streamingStubEngine)(nil)
 )
 
-func (e *streamingStubEngine) Version() string { return "0.17.1-liry.3" }
+func (e *streamingStubEngine) Version() string { return "0.17.1-liry.4" }
 
 func (e *streamingStubEngine) LoadVoiceModel(path string) (core.ModelID, error) {
 	e.mu.Lock()

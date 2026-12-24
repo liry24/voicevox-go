@@ -24,13 +24,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && echo "${VVM_TERMS_SHA256}  /out/licenses/TERMS.txt" | sha256sum -c -
 
 # ------------------------------------------------------------------------------
-# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.3)
+# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.4)
 # ------------------------------------------------------------------------------
 FROM debian:trixie-slim AS libs-downloader
 
-ARG CORE_VERSION=v0.17.1-liry.3
-ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.3/voicevox_core-linux-x64-v0.17.1-liry.3.tar.gz"
-ARG CORE_SHA256="cae1c215f6d480e8cab3b4d403f59d31d2491ac970bcab18068ba5614c2f1a1a"
+ARG CORE_VERSION=v0.17.1-liry.4
+ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.4/voicevox_core-linux-x64-v0.17.1-liry.4.tar.gz"
+ARG CORE_SHA256="4b83d5d2f428fc521e3ca07d086511b957387a5a1fd2ddb36c55133a9fece1a1"
 
 ENV ORT_URL="https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz"
 ENV ORT_SHA256="0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb"
@@ -130,7 +130,7 @@ COPY --from=libs-downloader /out/licenses/ONNXRUNTIME_TERMS.txt /usr/share/licen
 COPY --from=libs-downloader /out/licenses/VOICEVOX_CORE_LICENSE /usr/share/licenses/voicevox-go/VOICEVOX_CORE_LICENSE
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/voicevox-go/
 
-# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.3)
+# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.4)
 COPY --from=libs-downloader /out/lib/ /usr/local/lib/
 RUN ldconfig
 
