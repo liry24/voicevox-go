@@ -1,6 +1,6 @@
 # voicevox-go
 
-Lightweight Go (CGO) VOICEVOX inference server built directly on `liry24/voicevox_core` `v0.17.1-liry.4` (C ABI `0.17.1` compatible) with zero-RAM startup catalog scanning, elastic VVM slot pooling (`1 -> 2`), lazy Open JTalk purge, immediate `jemalloc` RSS reclamation, official compatible endpoints, and a 1-roundtrip 24 kHz Opus / WAV API.
+Lightweight Go (CGO) VOICEVOX inference server built directly on `liry24/voicevox_core` `v0.17.1-liry.5` (C ABI `0.17.1` compatible, `linux/amd64` `x86-64-v3` AVX2/FMA) with zero-RAM startup catalog scanning, elastic VVM slot pooling (`1 -> 2`), lazy Open JTalk purge, immediate `jemalloc` RSS reclamation, official compatible endpoints, and a 1-roundtrip 24 kHz Opus / WAV API.
 
 ## Quick Start (Docker / GHCR)
 
@@ -53,7 +53,7 @@ docker build --build-arg VVM_FILES="0.vvm 1.vvm 3.vvm" -t voicevox-go:custom .
 - `VV_CPU_NUM_THREADS` (default `2`), `VV_MAX_CHUNK_RUNES` (default `95`), `VV_MAX_TEXT_RUNES` (default `1000`), `VV_MAX_AUDIO_QUERY_RUNES` (defaults to `VV_MAX_CHUNK_RUNES`)
 - `VV_BASE_SLOTS` (`1`), `VV_MAX_SLOTS` (`2`), `VV_MAX_RSS_MB` (`2400`)
 - `VV_BASE_IDLE_TTL` (`90s`), `VV_BURST_IDLE_TTL` (`45s`), `VV_MIN_DWELL_TTL` (`30s`), `VV_UNCLAIMED_PREWARM_TTL` (`30s`)
-- `VV_CORE_ORT_ARENA` (image default `"disabled"`), `VV_CORE_GLOBAL_THREADS` (`"2"`), `VV_CORE_TALK_ONLY` (`"true"`), `VV_CORE_LAZY_JTALK` (`"true"`), `VV_CORE_PURGE_JTALK_ON_EMPTY` (`"true"`), `VV_CORE_DECODE_CHUNK_FRAMES` (`"250"`), `VV_CORE_PURGE_ALLOCATOR` (`"true"`), `VV_CORE_MMAP_VVM` (`"true"`), `VV_CORE_ORT_MEM_PATTERN` (`"true"`), `VV_CORE_ORT_FLUSH_TO_ZERO` (`"true"`)
+- `VV_CORE_ORT_ARENA` (image default `"shared"`), `VV_CORE_GLOBAL_THREADS` (`"2"`), `VV_CORE_TALK_ONLY` (`"true"`), `VV_CORE_LAZY_JTALK` (`"true"`), `VV_CORE_PURGE_JTALK_ON_EMPTY` (`"true"`), `VV_CORE_JTALK_MADV_RANDOM` (`"true"`), `VV_CORE_DECODE_CHUNK_FRAMES` (`"250"`), `VV_CORE_PURGE_ALLOCATOR` (`"true"`), `VV_CORE_MMAP_VVM` (`"true"`), `VV_CORE_ORT_MEM_PATTERN` (`"true"`), `VV_CORE_ORT_FLUSH_TO_ZERO` (`"true"`)
 
 ## License & Attribution
 
