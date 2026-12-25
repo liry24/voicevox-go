@@ -56,6 +56,7 @@ func (s *Server) handleV1TTS(w http.ResponseWriter, r *http.Request) {
 		PostPhonemeLength: defaultFloat(body.PostPhonemeLength, 0.0),
 		OutputFormat:      body.OutputFormat,
 		OpusBitrate:       body.OpusBitrate,
+		Stream:            body.Stream,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())

@@ -29,6 +29,12 @@ const (
 	// of a streaming /v1/tts response, bounding vocoder overlap overhead and peak RAM.
 	NextStreamChunkFrames = 188
 
+	// InterSentencePauseLength is the post-phoneme silence duration (in seconds at 1.0x speed,
+	// scaled automatically by voicevox_core using speedScale) preserved on non-final
+	// sentence/paragraph-boundary streaming chunks so early sentence splitting neither erases
+	// natural inter-sentence pauses nor splices vocoder waveforms with 0 ms separation.
+	InterSentencePauseLength = 0.28
+
 	// FormatLengthPrefixedOpus returns buffered 4-byte LE length-prefixed Opus frames.
 	FormatLengthPrefixedOpus = "length_prefixed_opus"
 	// FormatWAV returns a 24 kHz 16-bit LE mono RIFF/WAVE payload.
@@ -90,7 +96,9 @@ type Request struct {
 	PostPhonemeLength float64
 	OutputFormat      string
 	OpusBitrate       int
+	Stream            bool
 	Chunks            []string
+	ChunkSentenceEnds []bool
 }
 
 // Service orchestrates chunked VOICEVOX synthesis, AudioQuery patching, single-copy WAV
@@ -146,16 +154,11 @@ func (s *Service) Close() error {
 	return nil
 }
 
-// Validate checks text limits, splits chunks, validates format, Opus bitrate, and synthesis scales.
+// Validate checks text limits, validates format, splits chunks, and validates Opus bitrate and synthesis scales.
 func (s *Service) Validate(req Request) (Request, error) {
 	if utf8.RuneCountInString(req.Text) > s.maxTextRunes {
 		return Request{}, &ValidationError{Msg: fmt.Sprintf("text exceeds maximum length of %d runes", s.maxTextRunes)}
 	}
-	chunks := chunker.Split(req.Text, s.maxChunkRunes)
-	if len(chunks) == 0 {
-		return Request{}, &ValidationError{Msg: "text must not be empty"}
-	}
-	req.Chunks = chunks
 
 	if req.OutputFormat == "" {
 		req.OutputFormat = FormatLengthPrefixedOpus
@@ -163,6 +166,29 @@ func (s *Service) Validate(req Request) (Request, error) {
 	if req.OutputFormat != FormatLengthPrefixedOpus && req.OutputFormat != FormatWAV {
 		return Request{}, &ValidationError{Msg: fmt.Sprintf("unsupported output_format %q (expected length_prefixed_opus or wav)", req.OutputFormat)}
 	}
+
+	var (
+		chunks            []string
+		chunkSentenceEnds []bool
+	)
+	if req.Stream && req.OutputFormat == FormatLengthPrefixedOpus {
+		streamChunks := chunker.SplitForStreamingChunks(req.Text, s.maxChunkRunes)
+		if len(streamChunks) > 0 {
+			chunks = make([]string, len(streamChunks))
+			chunkSentenceEnds = make([]bool, len(streamChunks))
+			for i, sc := range streamChunks {
+				chunks[i] = sc.Text
+				chunkSentenceEnds[i] = sc.SentenceEnd
+			}
+		}
+	} else {
+		chunks = chunker.Split(req.Text, s.maxChunkRunes)
+	}
+	if len(chunks) == 0 {
+		return Request{}, &ValidationError{Msg: "text must not be empty"}
+	}
+	req.Chunks = chunks
+	req.ChunkSentenceEnds = chunkSentenceEnds
 
 	bitrate, err := opus.ValidateBitrate(req.OpusBitrate)
 	if err != nil {
@@ -216,9 +242,11 @@ func (s *Service) prepareSynthesis(ctx context.Context, req Request) (*pool.Leas
 
 	useRenderPCM := s.catalog.StyleType(req.StyleID) == "streaming_talk"
 	zero := 0.0
+	interSentencePause := InterSentencePauseLength
 	speed, pitch, intonation, volume := req.SpeedScale, req.PitchScale, req.IntonationScale, req.VolumeScale
 	prePhoneme, postPhoneme := req.PrePhonemeLength, req.PostPhonemeLength
 	chunks := req.Chunks
+	chunkSentenceEnds := req.ChunkSentenceEnds
 	styleID := req.StyleID
 
 	buildChunkQuery := func(cctx context.Context, i int, chunk string) ([]byte, error) {
@@ -239,6 +267,8 @@ func (s *Service) prepareSynthesis(ctx context.Context, req Request) (*pool.Leas
 		chunkPost := &zero
 		if i == len(chunks)-1 {
 			chunkPost = &postPhoneme
+		} else if i < len(chunkSentenceEnds) && chunkSentenceEnds[i] {
+			chunkPost = &interSentencePause
 		}
 
 		patched, err := core.ApplyAudioQueryOverrides(queryJSON, core.AudioQueryOverrides{

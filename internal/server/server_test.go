@@ -1431,3 +1431,53 @@ func TestIdleActivityExemptsProbesAndUnauthorized(t *testing.T) {
 		t.Fatalf("expected OnShutdown called once, got %d", shutdownCalls.Load())
 	}
 }
+
+func TestV1TTSStreamingSplitsMultiSentenceEarlyUnderDefaultMaxChunkRunes(t *testing.T) {
+	env := newTestServer(t, withMaxChunkRunes(95))
+	text := "本日は晴天なり。音声合成のメモリ使用量と推論品質を確認するために、少し長めの日本語テキストを読み上げています。"
+
+	// Buffered request keeps <95-rune text in a single query.
+	respBuf, err := http.Post(env.ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"`+text+`","style_id":3,"stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(respBuf.Body)
+	respBuf.Body.Close()
+	if respBuf.StatusCode != http.StatusOK {
+		t.Fatalf("buffered status = %d, want 200", respBuf.StatusCode)
+	}
+	env.eng.mu.Lock()
+	bufQueries := append([]string(nil), env.eng.seenQueries...)
+	env.eng.seenQueries = nil
+	env.eng.mu.Unlock()
+	if len(bufQueries) != 1 {
+		t.Fatalf("buffered queries = %d (%q), want 1", len(bufQueries), bufQueries)
+	}
+
+	// Streaming request splits on sentence boundary under 95 runes to cut TTFB,
+	// and preserves natural inter-sentence pause on chunk 0 while keeping chunk 1 pre=0.
+	env.eng.mu.Lock()
+	env.eng.seenSyntheses = nil
+	env.eng.mu.Unlock()
+	respStream, err := http.Post(env.ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"`+text+`","style_id":3,"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(respStream.Body)
+	respStream.Body.Close()
+	if respStream.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", respStream.StatusCode)
+	}
+	env.eng.mu.Lock()
+	streamQueries := append([]string(nil), env.eng.seenQueries...)
+	streamSyntheses := append([]string(nil), env.eng.seenSyntheses...)
+	env.eng.mu.Unlock()
+	if len(streamQueries) != 2 || streamQueries[0] != "本日は晴天なり。" {
+		t.Fatalf("stream queries = %q, want 2 chunks starting with first sentence", streamQueries)
+	}
+	if len(streamSyntheses) != 2 ||
+		!strings.Contains(streamSyntheses[0], `"postPhonemeLength":0.28`) ||
+		!strings.Contains(streamSyntheses[1], `"prePhonemeLength":0`) {
+		t.Fatalf("expected inter-sentence pause on chunk 0 and pre=0 on chunk 1, got %q", streamSyntheses)
+	}
+}

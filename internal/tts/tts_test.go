@@ -68,7 +68,7 @@ var (
 	_ core.StreamingPCMEngine = (*streamingStubEngine)(nil)
 )
 
-func (e *streamingStubEngine) Version() string { return "0.17.1-liry.4" }
+func (e *streamingStubEngine) Version() string { return "0.17.1-liry.5" }
 
 func (e *streamingStubEngine) LoadVoiceModel(path string) (core.ModelID, error) {
 	e.mu.Lock()
@@ -642,5 +642,52 @@ func TestStreamOpusSliceErrorAndFallbackAndWAVDirectRenderPCM(t *testing.T) {
 	eng.mu.Unlock()
 	if rc != 1 || sc != 1 {
 		t.Fatalf("expected renderPCMCalls=1 synthesisCalls=1 for streaming_talk+talk WAV, got render=%d syn=%d", rc, sc)
+	}
+}
+
+func TestValidateSplitsMultiSentenceEarlyOnlyForStreamingOpus(t *testing.T) {
+	svc, _, _ := newTestService(t, 40, 95)
+	text := "本日は晴天なり。音声合成のメモリ使用量と推論品質を確認するために、少し長めの日本語テキストを読み上げています。"
+
+	buffered, err := svc.Validate(Request{
+		Text:         text,
+		StyleID:      3,
+		SpeedScale:   1.0,
+		OutputFormat: FormatLengthPrefixedOpus,
+		Stream:       false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(buffered.Chunks) != 1 {
+		t.Fatalf("buffered Opus expected 1 chunk under 95 runes, got %d: %q", len(buffered.Chunks), buffered.Chunks)
+	}
+
+	wavReq, err := svc.Validate(Request{
+		Text:         text,
+		StyleID:      3,
+		SpeedScale:   1.0,
+		OutputFormat: FormatWAV,
+		Stream:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(wavReq.Chunks) != 1 {
+		t.Fatalf("WAV expected 1 chunk under 95 runes even if Stream=true, got %d: %q", len(wavReq.Chunks), wavReq.Chunks)
+	}
+
+	streamed, err := svc.Validate(Request{
+		Text:         text,
+		StyleID:      3,
+		SpeedScale:   1.0,
+		OutputFormat: FormatLengthPrefixedOpus,
+		Stream:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(streamed.Chunks) != 2 || streamed.Chunks[0] != "本日は晴天なり。" {
+		t.Fatalf("streaming Opus expected early sentence split, got %q", streamed.Chunks)
 	}
 }
