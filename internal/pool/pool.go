@@ -206,15 +206,46 @@ type slot struct {
 	pendingUnload   bool
 	timer           Timer
 	timerGen        uint64
+	synthGate       chan struct{}
 }
 
 // Lease represents an active inference reference to a loaded VVM model.
 // Callers MUST invoke Release() once inference completes.
 type Lease struct {
-	ModelID core.ModelID
-	Hit     bool
-	pool    *Pool
-	once    sync.Once
+	ModelID   core.ModelID
+	Hit       bool
+	pool      *Pool
+	synthGate chan struct{}
+	once      sync.Once
+}
+
+// AcquireSynthGate acquires the per-VVM synthesis gate for this lease's loaded model.
+// voicevox_core serializes decoder inference per loaded VVM via an internal session mutex;
+// serializing whole synthesis requests per VVM prevents two concurrent streams on the same
+// VVM from interleaving slices (which doubles effective RTF and causes underruns) while
+// allowing streams on distinct VVMs to execute in parallel.
+// The returned release function is idempotent and must be called when synthesis finishes.
+func (l *Lease) AcquireSynthGate(ctx context.Context) (func(), error) {
+	if l == nil || l.synthGate == nil {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case l.synthGate <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-l.synthGate
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Release decrements the active inference reference count and executes deferred unload
@@ -686,9 +717,10 @@ func (p *Pool) Acquire(ctx context.Context, styleID uint32) (*Lease, error) {
 			p.touchCohortLocked(rec.ModelID, now)
 			p.mu.Unlock()
 			return &Lease{
-				ModelID: rec.ModelID,
-				Hit:     directHit,
-				pool:    p,
+				ModelID:   rec.ModelID,
+				Hit:       directHit,
+				pool:      p,
+				synthGate: s.synthGate,
 			}, nil
 		}
 		p.mu.Unlock()
@@ -1069,6 +1101,7 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 			lastUsedAt: now,
 			unclaimed:  mode == loadModePrewarmUnclaimed,
 			isBurst:    isBurst && len(p.slots) >= p.policy.BaseSlots,
+			synthGate:  make(chan struct{}, 1),
 		}
 		p.slots[loadedID] = s
 		p.scheduleIdleTimerLocked(s, now, p.slotIdleTTL(s))

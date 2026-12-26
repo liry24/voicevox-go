@@ -120,18 +120,33 @@ func TestSplitForStreaming(t *testing.T) {
 		}
 	})
 
-	t.Run("coalesces short lead into medium sentence then splits next", func(t *testing.T) {
+	t.Run("coalesces short-to-medium 2-sentence chat under default 40/68 limits", func(t *testing.T) {
 		in := "えっ！本当？それはすごいニュースですね。詳しく教えてください。"
 		got := SplitForStreaming(in, DefaultMaxRunes)
-		want := []string{"えっ！本当？それはすごいニュースですね。", "詳しく教えてください。"}
-		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-			t.Fatalf("got %q, want %q", got, want)
+		if len(got) != 1 || got[0] != in {
+			t.Fatalf("got %q, want [%q]", got, in)
+		}
+
+		s1 := "ストリーミングテストです。"
+		s2 := "二番目の文も合成します。"
+		got2 := SplitForStreaming(s1+s2, DefaultMaxRunes)
+		if len(got2) != 1 || got2[0] != s1+s2 {
+			t.Fatalf("got %q, want [%q]", got2, s1+s2)
 		}
 	})
 
-	t.Run("splits multi-sentence text under 95 runes at sentence boundary", func(t *testing.T) {
-		s1 := "ストリーミングテストです。"
-		s2 := "二番目の文も合成します。"
+	t.Run("splits multi-sentence text exceeding default 68-rune merge cap at sentence boundary", func(t *testing.T) {
+		s1 := "さっきの会議で決まった内容を確認しておくね。"
+		s2 := "次のスプリントではストリーミング配信の遅延改善とキャッシュ設計を最優先課題として進める予定です。"
+		got := SplitForStreaming(s1+s2, DefaultMaxRunes)
+		if len(got) != 2 || got[0] != s1 || got[1] != s2 {
+			t.Fatalf("got %q, want [%q %q]", got, s1, s2)
+		}
+	})
+
+	t.Run("splits once lead sentence reaches default 40-rune min threshold", func(t *testing.T) {
+		s1 := "今日はちょっと遅れてしまって本当にごめんね、今からすぐ合流するから少し待っててね。"
+		s2 := "ありがとう、すぐ行くよ！"
 		got := SplitForStreaming(s1+s2, DefaultMaxRunes)
 		if len(got) != 2 || got[0] != s1 || got[1] != s2 {
 			t.Fatalf("got %q, want [%q %q]", got, s1, s2)
@@ -147,21 +162,68 @@ func TestSplitForStreaming(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps consecutive sentence punctuation and closing brackets together", func(t *testing.T) {
+	t.Run("custom low limits coalesce short lead and preserve boundary semantics", func(t *testing.T) {
+		extract := func(chunks []StreamChunk) []string {
+			out := make([]string, len(chunks))
+			for i, c := range chunks {
+				out[i] = c.Text
+			}
+			return out
+		}
+
+		got1 := extract(SplitForStreamingChunksWithLimits("えっ！本当？それはすごいニュースですね。詳しく教えてください。", DefaultMaxRunes, 12, 32))
+		want1 := []string{"えっ！本当？それはすごいニュースですね。", "詳しく教えてください。"}
+		if len(got1) != len(want1) || got1[0] != want1[0] || got1[1] != want1[1] {
+			t.Fatalf("custom lead coalesce got %q, want %q", got1, want1)
+		}
+
 		s1 := "「本当にこれで大丈夫なの！？」"
 		s2 := "もちろん問題なく動作します。"
-		got := SplitForStreaming(s1+s2, DefaultMaxRunes)
-		if len(got) != 2 || got[0] != s1 || got[1] != s2 {
-			t.Fatalf("got %q, want [%q %q]", got, s1, s2)
+		got2 := extract(SplitForStreamingChunksWithLimits(s1+s2, DefaultMaxRunes, 12, 32))
+		if len(got2) != 2 || got2[0] != s1 || got2[1] != s2 {
+			t.Fatalf("closing brackets got %q, want [%q %q]", got2, s1, s2)
 		}
-	})
 
-	t.Run("preserves original space when coalescing short English sentences", func(t *testing.T) {
-		in := "Hi! How are you? I am doing very well today."
-		got := SplitForStreaming(in, DefaultMaxRunes)
-		want := []string{"Hi! How are you?", "I am doing very well today."}
-		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-			t.Fatalf("got %q, want %q", got, want)
+		got3 := extract(SplitForStreamingChunksWithLimits("Hi! How are you? I am doing very well today.", DefaultMaxRunes, 12, 32))
+		want3 := []string{"Hi! How are you?", "I am doing very well today."}
+		if len(got3) != len(want3) || got3[0] != want3[0] || got3[1] != want3[1] {
+			t.Fatalf("English spacing got %q, want %q", got3, want3)
+		}
+
+		p1 := "最初の段落のテキストを読み上げます"
+		p2 := "次の段落のテキストを読み上げます"
+		got4 := extract(SplitForStreamingChunksWithLimits(p1+"\r\n\r\n"+p2, DefaultMaxRunes, 12, 32))
+		if len(got4) != 2 || got4[0] != p1 || got4[1] != p2 {
+			t.Fatalf("multi-line paragraphs got %q, want [%q %q]", got4, p1, p2)
+		}
+
+		nbsp1 := "これは長い最初の文です。"
+		nbsp2 := "これも長い二番目の文です。"
+		got5 := extract(SplitForStreamingChunksWithLimits(nbsp1+"\u00A0"+nbsp2, DefaultMaxRunes, 12, 32))
+		if len(got5) != 2 || got5[0] != nbsp1 || got5[1] != nbsp2 {
+			t.Fatalf("NBSP between sentences got %q", got5)
+		}
+
+		in2 := "あなたは本当にそう思いますか？\"はい、もちろんです。\""
+		got6 := extract(SplitForStreamingChunksWithLimits(in2, DefaultMaxRunes, 12, 32))
+		want6 := []string{"あなたは本当にそう思いますか？", "\"はい、もちろんです。\""}
+		if len(got6) != 2 || got6[0] != want6[0] || got6[1] != want6[1] {
+			t.Fatalf("unspaced opening ASCII quote got %q, want %q", got6, want6)
+		}
+
+		in3 := "She asked, \"Are you sure?\" Yes, of course it works."
+		got7 := extract(SplitForStreamingChunksWithLimits(in3, DefaultMaxRunes, 12, 32))
+		want7 := []string{"She asked, \"Are you sure?\"", "Yes, of course it works."}
+		if len(got7) != 2 || got7[0] != want7[0] || got7[1] != want7[1] {
+			t.Fatalf("closed ASCII quote got %q, want %q", got7, want7)
+		}
+
+		m1 := "今日はとても良い天気ですね。"
+		mid := "はい。"
+		m3 := "これから新しい機能の動作を順番に詳しく確認していきましょう。"
+		got8 := extract(SplitForStreamingChunksWithLimits(m1+mid+m3, DefaultMaxRunes, 12, 32))
+		if len(got8) != 2 || got8[0] != m1+mid || got8[1] != m3 {
+			t.Fatalf("isolated short middle sentence got %q", got8)
 		}
 	})
 
@@ -170,15 +232,6 @@ func TestSplitForStreaming(t *testing.T) {
 		got := SplitForStreaming(in, DefaultMaxRunes)
 		if len(got) != 1 || got[0] != in {
 			t.Fatalf("got %q, want [%q]", got, in)
-		}
-	})
-
-	t.Run("splits multi-line paragraphs under 95 runes", func(t *testing.T) {
-		p1 := "最初の段落のテキストを読み上げます"
-		p2 := "次の段落のテキストを読み上げます"
-		got := SplitForStreaming(p1+"\r\n\r\n"+p2, DefaultMaxRunes)
-		if len(got) != 2 || got[0] != p1 || got[1] != p2 {
-			t.Fatalf("got %q, want [%q %q]", got, p1, p2)
 		}
 	})
 
@@ -227,43 +280,10 @@ func TestSplitForStreaming(t *testing.T) {
 		}
 	})
 
-	t.Run("trims unicode whitespace like NBSP between sentences", func(t *testing.T) {
-		s1 := "これは長い最初の文です。"
-		s2 := "これも長い二番目の文です。"
-		got := SplitForStreaming(s1+"\u00A0"+s2, DefaultMaxRunes)
-		if len(got) != 2 || got[0] != s1 || got[1] != s2 {
-			t.Fatalf("NBSP between sentences got %q", got)
-		}
-	})
-
-	t.Run("keeps Japanese quoted clauses and symmetric ASCII quotes intact", func(t *testing.T) {
+	t.Run("keeps Japanese quoted clauses intact", func(t *testing.T) {
 		in1 := "「本当にこれで大丈夫ですか？」と彼は尋ねた。"
 		if got := SplitForStreaming(in1, DefaultMaxRunes); len(got) != 1 || got[0] != in1 {
 			t.Fatalf("quoted Japanese clause got %q, want [%q]", got, in1)
-		}
-
-		in2 := "あなたは本当にそう思いますか？\"はい、もちろんです。\""
-		got2 := SplitForStreaming(in2, DefaultMaxRunes)
-		want2 := []string{"あなたは本当にそう思いますか？", "\"はい、もちろんです。\""}
-		if len(got2) != 2 || got2[0] != want2[0] || got2[1] != want2[1] {
-			t.Fatalf("unspaced opening ASCII quote got %q, want %q", got2, want2)
-		}
-
-		in3 := "She asked, \"Are you sure?\" Yes, of course it works."
-		got3 := SplitForStreaming(in3, DefaultMaxRunes)
-		want3 := []string{"She asked, \"Are you sure?\"", "Yes, of course it works."}
-		if len(got3) != 2 || got3[0] != want3[0] || got3[1] != want3[1] {
-			t.Fatalf("closed ASCII quote got %q, want %q", got3, want3)
-		}
-	})
-
-	t.Run("folds isolated ultra-short middle sentence into preceding chunk", func(t *testing.T) {
-		s1 := "今日はとても良い天気ですね。"
-		mid := "はい。"
-		s3 := "これから新しい機能の動作を順番に詳しく確認していきましょう。"
-		got := SplitForStreaming(s1+mid+s3, DefaultMaxRunes)
-		if len(got) != 2 || got[0] != s1+mid || got[1] != s3 {
-			t.Fatalf("isolated short middle sentence got %q", got)
 		}
 	})
 }

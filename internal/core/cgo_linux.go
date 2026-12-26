@@ -52,7 +52,9 @@ import (
 )
 
 // Synthesizer wraps voicevox_core's VoicevoxSynthesizer with an RWMutex guarding
-// against the Rust TOCTOU race between ids_for and run_session during model unload.
+// active C calls against concurrent Close(). In voicevox_core >= 0.17, LoadVoiceModel,
+// UnloadVoiceModel, and inference synchronize internally via Arc<Session> and internal locks,
+// so they share RLock while Close() acquires the exclusive Lock.
 type Synthesizer struct {
 	synthMu sync.RWMutex
 	synth   *C.struct_VoicevoxSynthesizer
@@ -61,9 +63,10 @@ type Synthesizer struct {
 }
 
 var (
-	_ Engine             = (*Synthesizer)(nil)
-	_ BorrowedEngine     = (*Synthesizer)(nil)
-	_ StreamingPCMEngine = (*Synthesizer)(nil)
+	_ Engine                      = (*Synthesizer)(nil)
+	_ BorrowedEngine              = (*Synthesizer)(nil)
+	_ StreamingPCMEngine          = (*Synthesizer)(nil)
+	_ ScheduledStreamingPCMEngine = (*Synthesizer)(nil)
 )
 
 // NewSynthesizer loads ONNX Runtime (process singleton), opens the Open JTalk dictionary,
@@ -187,10 +190,12 @@ func (s *Synthesizer) LoadVoiceModel(path string) (ModelID, error) {
 	return id, nil
 }
 
-// UnloadVoiceModel unloads a voice model from the synthesizer under an exclusive write lock.
+// UnloadVoiceModel unloads a voice model from the synthesizer under a shared read lock.
+// voicevox_core removes the model under its internal mutex and drops Arc<Session> outside it,
+// allowing concurrent inference on other loaded models without stalling.
 func (s *Synthesizer) UnloadVoiceModel(id ModelID) error {
-	s.synthMu.Lock()
-	defer s.synthMu.Unlock()
+	s.synthMu.RLock()
+	defer s.synthMu.RUnlock()
 
 	if s.closed {
 		return ErrClosed
@@ -331,6 +336,25 @@ func (s *Synthesizer) RenderPCMStreamWith(
 	nextChunkFrames int,
 	fn func(pcm []byte, lastSlice bool) error,
 ) error {
+	var schedule []int
+	if firstChunkFrames > 0 || nextChunkFrames > 0 {
+		schedule = []int{firstChunkFrames, nextChunkFrames}
+	}
+	return s.RenderPCMStreamScheduledWith(ctx, audioQueryJSON, styleID, enableInterrogativeUpspeak, schedule, 0, fn)
+}
+
+// RenderPCMStreamScheduledWith computes VoicevoxAudioFeature once and progressively renders
+// frame slices according to sliceSchedule (e.g. [45, 78, 150, 195]) with optional tailAbsorb
+// (capped at 16 frames on slice 0 so TTFB remains sharp).
+func (s *Synthesizer) RenderPCMStreamScheduledWith(
+	ctx context.Context,
+	audioQueryJSON []byte,
+	styleID uint32,
+	enableInterrogativeUpspeak bool,
+	sliceSchedule []int,
+	tailAbsorb int,
+	fn func(pcm []byte, lastSlice bool) error,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -368,20 +392,30 @@ func (s *Synthesizer) RenderPCMStreamWith(
 		return fn(nil, true)
 	}
 
+	sliceIdx := 0
 	for pos := 0; pos < totalFrames; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		step := nextChunkFrames
-		if pos == 0 && firstChunkFrames > 0 {
-			step = firstChunkFrames
+		step := 0
+		if len(sliceSchedule) > 0 {
+			idx := sliceIdx
+			if idx >= len(sliceSchedule) {
+				idx = len(sliceSchedule) - 1
+			}
+			step = sliceSchedule[idx]
 		}
 		if step <= 0 {
 			step = totalFrames - pos
 		}
+		remaining := totalFrames - pos
+		absorb := tailAbsorb
+		if sliceIdx == 0 && absorb > 16 {
+			absorb = 16
+		}
 		end := pos + step
-		if end > totalFrames {
+		if end >= totalFrames || (absorb > 0 && remaining <= step+absorb) {
 			end = totalFrames
 		}
 		lastSlice := end >= totalFrames
@@ -418,6 +452,7 @@ func (s *Synthesizer) RenderPCMStreamWith(
 			return err
 		}
 		pos = end
+		sliceIdx++
 	}
 
 	return nil

@@ -157,6 +157,20 @@ type StreamingPCMEngine interface {
 	) error
 }
 
+// ScheduledStreamingPCMEngine extends StreamingPCMEngine with multi-stage adaptive slice schedules
+// and tail absorption to avoid tiny trailing vocoder calls.
+type ScheduledStreamingPCMEngine interface {
+	RenderPCMStreamScheduledWith(
+		ctx context.Context,
+		audioQueryJSON []byte,
+		styleID uint32,
+		enableInterrogativeUpspeak bool,
+		sliceSchedule []int,
+		tailAbsorb int,
+		fn func(pcm []byte, lastSlice bool) error,
+	) error
+}
+
 // ApplyAudioQueryOverrides patches AudioQuery JSON with non-nil overrides and enforces native 24 kHz mono output.
 func ApplyAudioQueryOverrides(queryJSON []byte, overrides AudioQueryOverrides) ([]byte, error) {
 	var fields map[string]json.RawMessage

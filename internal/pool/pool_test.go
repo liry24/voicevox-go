@@ -1197,3 +1197,67 @@ func TestPoolDropPageCacheAndUnloadReclaimMode(t *testing.T) {
 		t.Fatalf("expected 1 PurgeAllocator call when FreeOSMemOnIdle=false and PurgeOnEvict=true, got %d", got)
 	}
 }
+
+func TestLeaseAcquireSynthGatePerVVMAndCancel(t *testing.T) {
+	env := newTestPoolEnv(t, 2, func(cfg *Config) {
+		cfg.BaseSlots = 2
+		cfg.MaxSlots = 2
+	})
+	ctx := context.Background()
+
+	// Two leases on the same VVM (style 0) share one per-VVM synthesis gate.
+	l1, err := env.pool.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l1.Release()
+	l2, err := env.pool.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Release()
+
+	// Lease on a distinct VVM (style 1) gets an independent gate.
+	lOther, err := env.pool.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lOther.Release()
+
+	rel1, err := l1.AcquireSynthGate(ctx)
+	if err != nil {
+		t.Fatalf("l1 AcquireSynthGate: %v", err)
+	}
+
+	// Distinct VVM must not block while VVM 0 gate is held.
+	relOther, err := lOther.AcquireSynthGate(ctx)
+	if err != nil {
+		t.Fatalf("lOther AcquireSynthGate: %v", err)
+	}
+	relOther()
+
+	// Second caller on same VVM respects context cancellation while queued.
+	cancelCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if _, err := l2.AcquireSynthGate(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on same-VVM gate contention, got %v", err)
+	}
+
+	// Releasing rel1 (idempotently) unblocks l2 immediately.
+	acquired := make(chan func(), 1)
+	go func() {
+		rel2, gErr := l2.AcquireSynthGate(ctx)
+		if gErr == nil {
+			acquired <- rel2
+		}
+	}()
+	rel1()
+	rel1() // idempotent second release must not block or corrupt gate
+
+	select {
+	case rel2 := <-acquired:
+		rel2()
+	case <-time.After(time.Second):
+		t.Fatal("expected l2 to acquire same-VVM synth gate after l1 released")
+	}
+}
