@@ -51,6 +51,7 @@ docker build --build-arg VVM_FILES="0.vvm 1.vvm 3.vvm" -t voicevox-go:custom .
 - `VV_LAZY_CACHE_DIR` (default `"/var/cache/voicevox/models"`), `VV_LAZY_CACHE_MAX_MB` (default `512`, `>= 64`), `VV_VVM_BASE_URL` (default `https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.17.1`)
 - `VV_ACQUIRE_WAIT_TIMEOUT` (default `"2s"`, `"0"` disables waiting before returning `429 pool_exhausted`)
 - `VV_CPU_NUM_THREADS` (default `2`), `VV_MAX_CHUNK_RUNES` (default `95`), `VV_MAX_TEXT_RUNES` (default `1000`), `VV_MAX_AUDIO_QUERY_RUNES` (defaults to `VV_MAX_CHUNK_RUNES`)
+- `VV_STREAM_SLICE_FRAMES` (default `"45,78,150,195"`), `VV_STREAM_TAIL_ABSORB` (default `28`), `VV_STREAM_MIN_CHUNK_RUNES` (default `40`), `VV_STREAM_MAX_MERGED_RUNES` (default `68`)
 - `VV_BASE_SLOTS` (`1`), `VV_MAX_SLOTS` (`2`), `VV_MAX_RSS_MB` (`2400`)
 - `VV_BASE_IDLE_TTL` (`90s`), `VV_BURST_IDLE_TTL` (`45s`), `VV_MIN_DWELL_TTL` (`30s`), `VV_UNCLAIMED_PREWARM_TTL` (`30s`)
 - `VV_CORE_ORT_ARENA` (image default `"shared"`), `VV_CORE_GLOBAL_THREADS` (`"2"`), `VV_CORE_TALK_ONLY` (`"true"`), `VV_CORE_LAZY_JTALK` (`"true"`), `VV_CORE_PURGE_JTALK_ON_EMPTY` (`"true"`), `VV_CORE_JTALK_MADV_RANDOM` (`"true"`), `VV_CORE_DECODE_CHUNK_FRAMES` (`"250"`), `VV_CORE_PURGE_ALLOCATOR` (`"true"`), `VV_CORE_MMAP_VVM` (`"true"`), `VV_CORE_ORT_MEM_PATTERN` (`"true"`), `VV_CORE_ORT_FLUSH_TO_ZERO` (`"true"`)

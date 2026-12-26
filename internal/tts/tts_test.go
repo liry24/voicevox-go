@@ -647,7 +647,7 @@ func TestStreamOpusSliceErrorAndFallbackAndWAVDirectRenderPCM(t *testing.T) {
 
 func TestValidateSplitsMultiSentenceEarlyOnlyForStreamingOpus(t *testing.T) {
 	svc, _, _ := newTestService(t, 40, 95)
-	text := "本日は晴天なり。音声合成のメモリ使用量と推論品質を確認するために、少し長めの日本語テキストを読み上げています。"
+	text := "本日は晴天なり。音声合成のメモリ使用量と推論品質を確認するために、少し長めの日本語テキストを読み上げて、オンデマンド環境での応答速度を詳しく計測しています。"
 
 	buffered, err := svc.Validate(Request{
 		Text:         text,
@@ -690,4 +690,278 @@ func TestValidateSplitsMultiSentenceEarlyOnlyForStreamingOpus(t *testing.T) {
 	if len(streamed.Chunks) != 2 || streamed.Chunks[0] != "本日は晴天なり。" {
 		t.Fatalf("streaming Opus expected early sentence split, got %q", streamed.Chunks)
 	}
+
+	// Typical <=68 rune two-sentence chat stays coalesced into one chunk under default 40/68 limits.
+	shortCoalesced, err := svc.Validate(Request{
+		Text:         "本日は晴天なり。今日はとても良い天気ですね。",
+		StyleID:      3,
+		SpeedScale:   1.0,
+		OutputFormat: FormatLengthPrefixedOpus,
+		Stream:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shortCoalesced.Chunks) != 1 {
+		t.Fatalf("short 2-sentence chat expected 1 chunk under 40/68 defaults, got %q", shortCoalesced.Chunks)
+	}
+}
+
+type scheduledCallRecord struct {
+	styleID    uint32
+	schedule   []int
+	tailAbsorb int
+}
+
+type scheduledStubEngine struct {
+	*streamingStubEngine
+	schedMu        sync.Mutex
+	schedCalls     []scheduledCallRecord
+	onScheduledRun func(ctx context.Context, styleID uint32) error
+}
+
+var _ core.ScheduledStreamingPCMEngine = (*scheduledStubEngine)(nil)
+
+func (e *scheduledStubEngine) RenderPCMStreamScheduledWith(
+	ctx context.Context,
+	_ []byte,
+	styleID uint32,
+	_ bool,
+	sliceSchedule []int,
+	tailAbsorb int,
+	fn func(pcm []byte, lastSlice bool) error,
+) error {
+	e.schedMu.Lock()
+	cp := append([]int(nil), sliceSchedule...)
+	e.schedCalls = append(e.schedCalls, scheduledCallRecord{
+		styleID:    styleID,
+		schedule:   cp,
+		tailAbsorb: tailAbsorb,
+	})
+	hook := e.onScheduledRun
+	e.schedMu.Unlock()
+
+	if hook != nil {
+		if err := hook(ctx, styleID); err != nil {
+			return err
+		}
+	}
+	if err := fn(makeDeterministicFramesPCM(45), false); err != nil {
+		return err
+	}
+	return fn(makeDeterministicFramesPCM(78), true)
+}
+
+func newTwoVVMScheduledService(t *testing.T) (*Service, *scheduledStubEngine, *pool.Pool) {
+	t.Helper()
+	dir := t.TempDir()
+	p0 := filepath.Join(dir, "0.vvm")
+	p1 := filepath.Join(dir, "1.vvm")
+	if err := os.WriteFile(p0, []byte("stub0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p1, []byte("stub1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	id1, _ := core.ParseModelID("22222222-2222-2222-2222-222222222222")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(path string) (core.ModelID, string, error) {
+		if path == p0 {
+			return id0, `[{
+				"name": "ずんだもん",
+				"speaker_uuid": "u0",
+				"version": "0.17.1",
+				"styles": [
+					{"name": "ノーマル", "id": 3, "type": "streaming_talk"},
+					{"name": "あまあま", "id": 8, "type": "streaming_talk"}
+				]
+			}]`, nil
+		}
+		return id1, `[{
+			"name": "春日部つむぎ",
+			"speaker_uuid": "u1",
+			"version": "0.17.1",
+			"styles": [
+				{"name": "ノーマル", "id": 26, "type": "streaming_talk"}
+			]
+		}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &streamingStubEngine{
+		idByPath:      map[string]core.ModelID{p0: id0, p1: id1},
+		loaded:        make(map[core.ModelID]bool),
+		framesPerCall: 123,
+	}
+	eng := &scheduledStubEngine{streamingStubEngine: base}
+	cfg := pool.DefaultConfig()
+	cfg.BaseSlots = 2
+	cfg.MaxSlots = 2
+	p := pool.New(cat, eng, &stubReclaimer{}, cfg)
+	t.Cleanup(func() { _ = p.Close() })
+
+	svc := New(Config{
+		Catalog: cat,
+		Pool:    p,
+		Engine:  eng,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+	t.Cleanup(func() { _ = svc.Close() })
+	return svc, eng, p
+}
+
+func TestStreamOpusScheduledSlicingAndFirstSliceMetric(t *testing.T) {
+	svc, eng, p := newTwoVVMScheduledService(t)
+	req, err := svc.Validate(Request{
+		Text:         "スケジュール検証テスト",
+		StyleID:      3,
+		SpeedScale:   1.0,
+		OutputFormat: FormatLengthPrefixedOpus,
+		Stream:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var startFirstSliceSet bool
+	committed, metrics, err := svc.StreamOpus(
+		context.Background(),
+		req,
+		func(_ bool, m *Metrics) error {
+			startFirstSliceSet = m.FirstSliceSynthSet.Load()
+			return nil
+		},
+		func([]byte) error { return nil },
+	)
+	if err != nil || !committed {
+		t.Fatalf("StreamOpus committed=%v err=%v", committed, err)
+	}
+	if !startFirstSliceSet || !metrics.FirstSliceSynthSet.Load() {
+		t.Fatal("expected FirstSliceSynthSet=true before onStart")
+	}
+	assertSlotsIdle(t, p)
+
+	eng.schedMu.Lock()
+	defer eng.schedMu.Unlock()
+	if len(eng.schedCalls) != 1 {
+		t.Fatalf("expected 1 scheduled call, got %d", len(eng.schedCalls))
+	}
+	gotSched := eng.schedCalls[0].schedule
+	wantSched := []int{FirstStreamChunkFrames, SecondStreamChunkFrames, ThirdStreamChunkFrames, NextStreamChunkFrames}
+	if fmt.Sprint(gotSched) != fmt.Sprint(wantSched) {
+		t.Fatalf("schedule = %v, want %v", gotSched, wantSched)
+	}
+	if eng.schedCalls[0].tailAbsorb != DefaultStreamTailAbsorbFrames {
+		t.Fatalf("tailAbsorb = %d, want %d", eng.schedCalls[0].tailAbsorb, DefaultStreamTailAbsorbFrames)
+	}
+}
+
+func TestStreamOpusPerVVMSynthGateSerializesSameVVMAndAllowsCrossVVM(t *testing.T) {
+	t.Run("same VVM serializes synthesis and supports waiter cancel", func(t *testing.T) {
+		svc, eng, p := newTwoVVMScheduledService(t)
+		var activeOnVVM0 atomic.Int32
+		var maxConcurrent atomic.Int32
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var enteredOnce sync.Once
+
+		eng.onScheduledRun = func(_ context.Context, styleID uint32) error {
+			cur := activeOnVVM0.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer activeOnVVM0.Add(-1)
+			if styleID == 3 {
+				enteredOnce.Do(func() { close(firstEntered) })
+				<-releaseFirst
+			}
+			return nil
+		}
+
+		reqA, _ := svc.Validate(Request{Text: "先発", StyleID: 3, SpeedScale: 1.0, OutputFormat: FormatLengthPrefixedOpus, Stream: true})
+		reqB, _ := svc.Validate(Request{Text: "後発", StyleID: 8, SpeedScale: 1.0, OutputFormat: FormatLengthPrefixedOpus, Stream: true})
+
+		errChA := make(chan error, 1)
+		go func() {
+			_, _, err := svc.StreamOpus(context.Background(), reqA, func(bool, *Metrics) error { return nil }, func([]byte) error { return nil })
+			errChA <- err
+		}()
+		<-firstEntered
+
+		// A canceled waiter on the same VVM exits promptly without committing or leaking a lease.
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		committedCancel, _, errCancel := svc.StreamOpus(cancelCtx, reqB, func(bool, *Metrics) error { return nil }, func([]byte) error { return nil })
+		if committedCancel || !errors.Is(errCancel, context.DeadlineExceeded) {
+			t.Fatalf("expected uncommitted DeadlineExceeded for canceled same-VVM waiter, got committed=%v err=%v", committedCancel, errCancel)
+		}
+
+		// A non-canceled waiter on the same VVM waits until A completes, never overlapping.
+		errChB := make(chan error, 1)
+		go func() {
+			_, _, err := svc.StreamOpus(context.Background(), reqB, func(bool, *Metrics) error { return nil }, func([]byte) error { return nil })
+			errChB <- err
+		}()
+		time.Sleep(30 * time.Millisecond)
+		close(releaseFirst)
+
+		if err := <-errChA; err != nil {
+			t.Fatalf("reqA failed: %v", err)
+		}
+		if err := <-errChB; err != nil {
+			t.Fatalf("reqB failed: %v", err)
+		}
+		if got := maxConcurrent.Load(); got != 1 {
+			t.Fatalf("same-VVM max concurrent synthesis = %d, want 1", got)
+		}
+		assertSlotsIdle(t, p)
+	})
+
+	t.Run("cross VVM runs synthesis in parallel", func(t *testing.T) {
+		svc, eng, p := newTwoVVMScheduledService(t)
+		bothEntered := make(chan struct{})
+		var enteredCount atomic.Int32
+
+		eng.onScheduledRun = func(ctx context.Context, _ uint32) error {
+			if enteredCount.Add(1) == 2 {
+				close(bothEntered)
+			}
+			select {
+			case <-bothEntered:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req0, _ := svc.Validate(Request{Text: "話者0", StyleID: 3, SpeedScale: 1.0, OutputFormat: FormatLengthPrefixedOpus, Stream: true})
+		req1, _ := svc.Validate(Request{Text: "話者1", StyleID: 26, SpeedScale: 1.0, OutputFormat: FormatLengthPrefixedOpus, Stream: true})
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		for _, r := range []Request{req0, req1} {
+			wg.Add(1)
+			go func(req Request) {
+				defer wg.Done()
+				_, _, err := svc.StreamOpus(ctx, req, func(bool, *Metrics) error { return nil }, func([]byte) error { return nil })
+				errCh <- err
+			}(r)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("cross-VVM parallel synthesis failed: %v", err)
+			}
+		}
+		assertSlotsIdle(t, p)
+	})
 }

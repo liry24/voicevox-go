@@ -136,6 +136,7 @@ jobs:
             -d '{"text":"ストリーミングテストです。二番目の文も合成します。","style_id":3,"output_format":"length_prefixed_opus","stream":true}' \
             -o /tmp/out.stream.lpopus
           grep -qi '^content-type: application/x-opus-le32' /tmp/stream.hdr
+          grep -qi '^x-vv-first-slice-synth-ms:' /tmp/stream.hdr
           test -s /tmp/out.stream.lpopus
 
           curl -fsS -X POST http://127.0.0.1:50021/v1/tts \

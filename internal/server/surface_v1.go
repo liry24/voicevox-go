@@ -138,6 +138,9 @@ func writeTTSBaseHeaders(h http.Header, m *tts.Metrics) {
 	if m.ModelID != "" {
 		h.Set("X-VV-Model-Id", m.ModelID)
 	}
+	if m.FirstSliceSynthSet.Load() {
+		h.Set("X-VV-First-Slice-Synth-Ms", strconv.FormatInt(m.FirstSliceSynthNs.Load()/int64(time.Millisecond), 10))
+	}
 }
 
 func writeTTSTimingHeaders(h http.Header, m *tts.Metrics) {

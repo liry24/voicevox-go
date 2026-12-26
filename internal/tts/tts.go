@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -21,13 +25,26 @@ const (
 	// DefaultMaxTextRunes caps total input text runes accepted by /v1/tts.
 	DefaultMaxTextRunes = 1000
 
-	// FirstStreamChunkFrames is the frame budget (~0.41 s at 93.75 fps) for the very first
-	// slice of a streaming /v1/tts response to minimize TTFB while filling jitter buffers.
-	FirstStreamChunkFrames = 38
+	// FirstStreamChunkFrames is the frame budget (45 frames = 480 ms = exact 24 Opus frames)
+	// for the very first slice of a streaming /v1/tts response.
+	FirstStreamChunkFrames = 45
 
-	// NextStreamChunkFrames is the frame budget (~2.01 s at 93.75 fps) for subsequent slices
-	// of a streaming /v1/tts response, bounding vocoder overlap overhead and peak RAM.
-	NextStreamChunkFrames = 188
+	// SecondStreamChunkFrames is the frame budget (78 frames; 45+78=123f = 65 Opus frames)
+	// for the second slice so Slice 1 finishes well inside Slice 0's 480 ms playback window
+	// and avoids any 1-frame cliff with legacy 65-frame prebuffer clients.
+	SecondStreamChunkFrames = 78
+
+	// ThirdStreamChunkFrames ramps up smoothly (150 frames = 1.60 s = exact 80 Opus frames)
+	// before settling at steady-state slices.
+	ThirdStreamChunkFrames = 150
+
+	// NextStreamChunkFrames is the steady-state frame budget (195 frames = 2.08 s = exact 104 Opus frames),
+	// bounding vocoder overlap overhead and peak RAM within decode_chunk_frames (250).
+	NextStreamChunkFrames = 195
+
+	// DefaultStreamTailAbsorbFrames absorbs tiny trailing slices (<= 2*MARGIN = 28 frames)
+	// into the current slice to eliminate redundant vocoder invocations.
+	DefaultStreamTailAbsorbFrames = 28
 
 	// InterSentencePauseLength is the post-phoneme silence duration (in seconds at 1.0x speed,
 	// scaled automatically by voicevox_core using speedScale) preserved on non-final
@@ -70,13 +87,15 @@ func (e *OpusEncodeError) Unwrap() error { return e.Err }
 
 // Metrics tracks per-request synthesis latency and audio duration counters.
 type Metrics struct {
-	LoadMs   int64
-	SlotHit  bool
-	ModelID  string
-	QueryNs  atomic.Int64
-	SynthNs  atomic.Int64
-	OpusNs   atomic.Int64
-	PCMBytes atomic.Int64
+	LoadMs             int64
+	SlotHit            bool
+	ModelID            string
+	QueryNs            atomic.Int64
+	SynthNs            atomic.Int64
+	OpusNs             atomic.Int64
+	PCMBytes           atomic.Int64
+	FirstSliceSynthNs  atomic.Int64
+	FirstSliceSynthSet atomic.Bool
 }
 
 // AudioMs returns the synthesized audio duration in milliseconds (24 kHz mono 16-bit = 48 B/ms).
@@ -101,6 +120,49 @@ type Request struct {
 	ChunkSentenceEnds []bool
 }
 
+type streamTuning struct {
+	sliceSchedule        []int
+	tailAbsorb           int
+	streamMinChunkRunes  int
+	streamMaxMergedRunes int
+}
+
+func loadStreamTuningFromEnv() streamTuning {
+	t := streamTuning{
+		sliceSchedule:        []int{FirstStreamChunkFrames, SecondStreamChunkFrames, ThirdStreamChunkFrames, NextStreamChunkFrames},
+		tailAbsorb:           DefaultStreamTailAbsorbFrames,
+		streamMinChunkRunes:  chunker.DefaultMinStreamChunkRunes,
+		streamMaxMergedRunes: chunker.DefaultMaxMergedStreamChunkRunes,
+	}
+	if raw := strings.TrimSpace(os.Getenv("VV_STREAM_SLICE_FRAMES")); raw != "" {
+		var sched []int
+		for _, part := range strings.Split(raw, ",") {
+			if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && n > 0 {
+				sched = append(sched, n)
+			}
+		}
+		if len(sched) > 0 {
+			t.sliceSchedule = sched
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("VV_STREAM_TAIL_ABSORB")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			t.tailAbsorb = n
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("VV_STREAM_MIN_CHUNK_RUNES")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			t.streamMinChunkRunes = n
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("VV_STREAM_MAX_MERGED_RUNES")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			t.streamMaxMergedRunes = n
+		}
+	}
+	return t
+}
+
 // Service orchestrates chunked VOICEVOX synthesis, AudioQuery patching, single-copy WAV
 // assembly, pooled Opus encoding, and depth-1 prefetch streaming without HTTP dependencies.
 type Service struct {
@@ -110,6 +172,7 @@ type Service struct {
 	opusPool      *opus.Pool
 	maxChunkRunes int
 	maxTextRunes  int
+	tuning        streamTuning
 }
 
 // Config configures a Service.
@@ -143,6 +206,7 @@ func New(cfg Config) *Service {
 		opusPool:      opus.NewPool(opusFactory, opus.DefaultPoolPerBitrate),
 		maxChunkRunes: maxChunkRunes,
 		maxTextRunes:  maxTextRunes,
+		tuning:        loadStreamTuningFromEnv(),
 	}
 }
 
@@ -172,7 +236,12 @@ func (s *Service) Validate(req Request) (Request, error) {
 		chunkSentenceEnds []bool
 	)
 	if req.Stream && req.OutputFormat == FormatLengthPrefixedOpus {
-		streamChunks := chunker.SplitForStreamingChunks(req.Text, s.maxChunkRunes)
+		streamChunks := chunker.SplitForStreamingChunksWithLimits(
+			req.Text,
+			s.maxChunkRunes,
+			s.tuning.streamMinChunkRunes,
+			s.tuning.streamMaxMergedRunes,
+		)
 		if len(streamChunks) > 0 {
 			chunks = make([]string, len(streamChunks))
 			chunkSentenceEnds = make([]bool, len(streamChunks))
@@ -344,16 +413,25 @@ func (s *Service) acquireAndPrepareStream(ctx context.Context, req Request) (*po
 			return err
 		}
 
-		firstFrames := NextStreamChunkFrames
+		var sched []int
 		if i == 0 {
-			firstFrames = FirstStreamChunkFrames
+			sched = slices.Clone(s.tuning.sliceSchedule)
+		} else {
+			lastStep := s.tuning.sliceSchedule[len(s.tuning.sliceSchedule)-1]
+			sched = []int{lastStep}
 		}
+		tailAbsorb := s.tuning.tailAbsorb
 
 		sStart := time.Now()
 		emitted := false
 		validateAndCall := func(pcm []byte, lastSlice bool) error {
+			sliceDur := time.Since(sStart).Nanoseconds()
+			metrics.SynthNs.Add(sliceDur)
+			if i == 0 && !emitted {
+				metrics.FirstSliceSynthNs.Store(sliceDur)
+				metrics.FirstSliceSynthSet.Store(true)
+			}
 			emitted = true
-			metrics.SynthNs.Add(time.Since(sStart).Nanoseconds())
 			if len(pcm)%2 != 0 {
 				return &DecodeError{Msg: fmt.Sprintf("unexpected odd PCM byte length: %d", len(pcm))}
 			}
@@ -364,7 +442,7 @@ func (s *Service) acquireAndPrepareStream(ctx context.Context, req Request) (*po
 		}
 
 		if useRenderPCM {
-			err = s.renderPCMStreamWith(cctx, patched, styleID, firstFrames, NextStreamChunkFrames, validateAndCall)
+			err = s.renderPCMStreamScheduledWith(cctx, patched, styleID, sched, tailAbsorb, validateAndCall)
 			if !emitted && errors.Is(err, core.ErrStyleNotFound) {
 				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
 				metrics.SynthNs.Add(time.Since(sStart).Nanoseconds())
@@ -396,6 +474,12 @@ func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, 
 	}
 	defer lease.Release()
 
+	releaseGate, err := lease.AcquireSynthGate(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer releaseGate()
+
 	if req.OutputFormat == FormatWAV {
 		wavOut := make([]byte, audio.WAVHeaderSize)
 		for i, chunk := range req.Chunks {
@@ -406,6 +490,7 @@ func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, 
 				return nil, nil, err
 			}
 		}
+		releaseGate()
 		lease.Release()
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -448,7 +533,8 @@ func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, 
 		}
 	}
 
-	// Release the VVM slot lease before flushing the final Opus frame.
+	// Release the per-VVM gate and VVM slot lease before flushing the final Opus frame.
+	releaseGate()
 	lease.Release()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -502,6 +588,17 @@ func (s *Service) StreamOpus(
 		defer close(done)
 		defer close(ch)
 		defer lease.Release()
+		releaseGate, gateErr := lease.AcquireSynthGate(pipeCtx)
+		if gateErr != nil {
+			if pipeCtx.Err() == nil {
+				select {
+				case ch <- chunkResult{err: gateErr}:
+				case <-pipeCtx.Done():
+				}
+			}
+			return
+		}
+		defer releaseGate()
 		for i, chunk := range req.Chunks {
 			isLastChunk := i == len(req.Chunks)-1
 			synthErr := synthChunkStreamWith(pipeCtx, i, chunk, func(pcm []byte, lastSlice bool) error {
@@ -623,16 +720,25 @@ func (s *Service) StreamOpus(
 	return true, metrics, nil
 }
 
-func (s *Service) renderPCMStreamWith(
+func (s *Service) renderPCMStreamScheduledWith(
 	ctx context.Context,
 	patched []byte,
 	styleID uint32,
-	firstChunkFrames int,
-	nextChunkFrames int,
+	schedule []int,
+	tailAbsorb int,
 	fn func(pcm []byte, lastSlice bool) error,
 ) error {
+	if sse, ok := s.engine.(core.ScheduledStreamingPCMEngine); ok {
+		return sse.RenderPCMStreamScheduledWith(ctx, patched, styleID, true, schedule, tailAbsorb, fn)
+	}
+	first := 0
+	next := 0
+	if len(schedule) > 0 {
+		first = schedule[0]
+		next = schedule[len(schedule)-1]
+	}
 	if se, ok := s.engine.(core.StreamingPCMEngine); ok {
-		return se.RenderPCMStreamWith(ctx, patched, styleID, true, firstChunkFrames, nextChunkFrames, fn)
+		return se.RenderPCMStreamWith(ctx, patched, styleID, true, first, next, fn)
 	}
 	return s.renderPCMWith(patched, styleID, func(pcm []byte) error {
 		return fn(pcm, true)

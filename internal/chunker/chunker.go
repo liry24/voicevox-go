@@ -11,18 +11,18 @@ const (
 	DefaultMaxRunes = 95
 
 	// DefaultMinStreamChunkRunes is the minimum preferred rune length before emitting
-	// a sentence-boundary split in streaming mode, avoiding prosody fragmentation and
-	// extra round-trips on ultra-short utterances like "えっ！本当？".
-	DefaultMinStreamChunkRunes = 12
+	// a sentence-boundary split in streaming mode, keeping typical 1-2 sentence chat messages
+	// intact (avoiding double OpenJTalk/padding/margin overhead) while still splitting long texts.
+	DefaultMinStreamChunkRunes = 40
 
 	// DefaultMinStreamTailRunes is the minimum preferred rune length for an isolated
 	// short sentence in streaming mode before folding it into the preceding chunk.
 	DefaultMinStreamTailRunes = 6
 
 	// DefaultMaxMergedStreamChunkRunes caps the combined rune length when coalescing
-	// short adjacent sentences in streaming mode so a short lead sentence never pulls
-	// a long follow-up sentence into chunk 0.
-	DefaultMaxMergedStreamChunkRunes = 32
+	// short adjacent sentences in streaming mode so long multi-sentence messages still split
+	// before triggering a large GenerateFullIntermediate TTFB/HWM spike.
+	DefaultMaxMergedStreamChunkRunes = 68
 )
 
 // StreamChunk represents one streaming synthesis chunk together with whether it ends
@@ -95,8 +95,23 @@ func SplitForStreaming(text string, maxRunes int) []string {
 // whether each chunk terminates at a natural sentence/paragraph boundary so callers can
 // preserve natural inter-sentence pauses without inserting silence on mid-sentence cuts.
 func SplitForStreamingChunks(text string, maxRunes int) []StreamChunk {
+	return SplitForStreamingChunksWithLimits(text, maxRunes, DefaultMinStreamChunkRunes, DefaultMaxMergedStreamChunkRunes)
+}
+
+// SplitForStreamingChunksWithLimits behaves identically to SplitForStreamingChunks while allowing
+// callers to customize the minimum sentence chunk length and merge cap.
+func SplitForStreamingChunksWithLimits(text string, maxRunes, minChunkRunes, maxMergedRunes int) []StreamChunk {
 	if maxRunes <= 0 {
 		maxRunes = DefaultMaxRunes
+	}
+	if minChunkRunes <= 0 {
+		minChunkRunes = DefaultMinStreamChunkRunes
+	}
+	if maxMergedRunes <= 0 {
+		maxMergedRunes = DefaultMaxMergedStreamChunkRunes
+	}
+	if maxMergedRunes < minChunkRunes {
+		maxMergedRunes = minChunkRunes
 	}
 
 	normalized := normalizeText(text)
@@ -104,9 +119,9 @@ func SplitForStreamingChunks(text string, maxRunes int) []StreamChunk {
 		return nil
 	}
 
-	minRunes := min(DefaultMinStreamChunkRunes, maxRunes)
+	minRunes := min(minChunkRunes, maxRunes)
 	minTailRunes := min(DefaultMinStreamTailRunes, maxRunes)
-	mergeLimit := min(DefaultMaxMergedStreamChunkRunes, maxRunes)
+	mergeLimit := min(maxMergedRunes, maxRunes)
 
 	paragraphs := strings.Split(normalized, "\n")
 	var segments []streamSegment

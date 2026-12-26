@@ -12,9 +12,10 @@ import (
 type Synthesizer struct{}
 
 var (
-	_ Engine             = (*Synthesizer)(nil)
-	_ BorrowedEngine     = (*Synthesizer)(nil)
-	_ StreamingPCMEngine = (*Synthesizer)(nil)
+	_ Engine                      = (*Synthesizer)(nil)
+	_ BorrowedEngine              = (*Synthesizer)(nil)
+	_ StreamingPCMEngine          = (*Synthesizer)(nil)
+	_ ScheduledStreamingPCMEngine = (*Synthesizer)(nil)
 )
 
 // NewSynthesizer returns ErrUnsupportedPlatform on non-Linux or non-CGO builds.
@@ -50,6 +51,9 @@ func (*Synthesizer) RenderPCMWith([]byte, uint32, bool, func([]byte) error) erro
 	return ErrUnsupportedPlatform
 }
 func (*Synthesizer) RenderPCMStreamWith(context.Context, []byte, uint32, bool, int, int, func([]byte, bool) error) error {
+	return ErrUnsupportedPlatform
+}
+func (*Synthesizer) RenderPCMStreamScheduledWith(context.Context, []byte, uint32, bool, []int, int, func([]byte, bool) error) error {
 	return ErrUnsupportedPlatform
 }
 func (*Synthesizer) Close() error { return nil }

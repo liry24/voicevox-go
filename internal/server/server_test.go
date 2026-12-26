@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1434,7 +1435,7 @@ func TestIdleActivityExemptsProbesAndUnauthorized(t *testing.T) {
 
 func TestV1TTSStreamingSplitsMultiSentenceEarlyUnderDefaultMaxChunkRunes(t *testing.T) {
 	env := newTestServer(t, withMaxChunkRunes(95))
-	text := "本日は晴天なり。音声合成のメモリ使用量と推論品質を確認するために、少し長めの日本語テキストを読み上げています。"
+	text := "本日は晴天なり。音声合成のメモリ使用量と推論品質を確認するために、少し長めの日本語テキストを読み上げて、オンデマンド環境での応答速度を詳しく計測しています。"
 
 	// Buffered request keeps <95-rune text in a single query.
 	respBuf, err := http.Post(env.ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"`+text+`","style_id":3,"stream":false}`))
@@ -1467,6 +1468,11 @@ func TestV1TTSStreamingSplitsMultiSentenceEarlyUnderDefaultMaxChunkRunes(t *test
 	respStream.Body.Close()
 	if respStream.StatusCode != http.StatusOK {
 		t.Fatalf("stream status = %d, want 200", respStream.StatusCode)
+	}
+	if firstSliceMs := respStream.Header.Get("X-VV-First-Slice-Synth-Ms"); firstSliceMs == "" {
+		t.Fatal("expected X-VV-First-Slice-Synth-Ms header on streaming /v1/tts response")
+	} else if ms, err := strconv.ParseInt(firstSliceMs, 10, 64); err != nil || ms < 0 {
+		t.Fatalf("invalid X-VV-First-Slice-Synth-Ms header %q: err=%v", firstSliceMs, err)
 	}
 	env.eng.mu.Lock()
 	streamQueries := append([]string(nil), env.eng.seenQueries...)
