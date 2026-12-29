@@ -49,11 +49,11 @@ jobs:
           tar -xzf /tmp/ort.tgz -C /tmp/ort
           sudo cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
 
-          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.5/voicevox_core-linux-x64-v0.17.1-liry.5.tar.gz" -o /tmp/core.tar.gz
-          echo "285a9029ee45b42d33cd10a9601f0834df7bb30e1a2ed2b35562d58f2ff38d67  /tmp/core.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.6/voicevox_core-linux-x64-v0.17.1-liry.6.tar.gz" -o /tmp/core.tar.gz
+          echo "4fcf797d38ccf170c890efee8d13fcf8c0614de754de7769902edf10ccf0151a  /tmp/core.tar.gz" | sha256sum -c -
           tar -xzf /tmp/core.tar.gz -C /tmp/core
-          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.5/include/voicevox_core.h /usr/local/include/voicevox_core.h
-          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.5/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.6/include/voicevox_core.h /usr/local/include/voicevox_core.h
+          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.6/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
           sudo ldconfig
           rm -rf /tmp/ort.tgz /tmp/core.tar.gz /tmp/ort /tmp/core
 
@@ -111,7 +111,7 @@ jobs:
           curl -fsS http://127.0.0.1:50021/speakers | grep -q '"ずんだもん"'
           curl -fsS http://127.0.0.1:50021/v1/speakers | grep -q '"ずんだもん"'
           status_init=$(curl -fsS http://127.0.0.1:50021/v1/status)
-          echo "$status_init" | jq -e '.loaded_slots == 0 and .allocator == "jemalloc" and .base_slots == 1 and .max_slots == 2'
+          echo "$status_init" | jq -e '.loaded_slots == 0 and .allocator == "jemalloc" and .base_slots == 1 and .max_slots == 2 and .concurrent_sessions == false and .max_concurrent_synth == 4 and .synth_concurrency_per_vvm == 1 and .in_flight == 0'
 
           # 3. Prewarm unclaimed -> loaded
           curl -fsS -X POST http://127.0.0.1:50021/v1/prewarm \
@@ -171,7 +171,7 @@ jobs:
           # 8. UNIX Domain Socket + exit_when_idle graceful shutdown + socket removal
           sock_dir=$(mktemp -d)
           chmod 0777 "$sock_dir"
-          trap 'docker logs vv-smoke || true; docker logs vv-idle || true; docker rm -f vv-smoke vv-unix vv-idle || true; rm -rf "$sock_dir"' EXIT
+          trap 'docker logs vv-smoke || true; docker logs vv-idle || true; docker logs vv-concurrent || true; docker rm -f vv-smoke vv-unix vv-idle vv-concurrent || true; rm -rf "$sock_dir"' EXIT
           docker run -d --name vv-unix \
             -v "${sock_dir}:/sock" \
             -e VV_UNIX_SOCKET=/sock/vv.sock \
@@ -218,6 +218,64 @@ jobs:
           exit_code=$(timeout 20 docker wait vv-idle)
           test "$exit_code" -eq 0
           test ! -e "${sock_dir}/vv-idle.sock"
+
+          # 10. Shared-weight concurrent sessions (VV_CORE_CONCURRENT_SESSIONS=true + 4 parallel buffered & streaming /v1/tts on same VVM)
+          docker run -d --name vv-concurrent \
+            -v "${sock_dir}:/sock" \
+            -e VV_UNIX_SOCKET=/sock/vv-conc.sock \
+            -e VV_UNIX_SOCKET_MODE=0666 \
+            -e VV_CPU_NUM_THREADS=2 \
+            -e VV_CORE_GLOBAL_THREADS=0 \
+            -e VV_CORE_ORT_OPT_LEVEL=3 \
+            -e VV_CORE_CONCURRENT_SESSIONS=true \
+            -e VV_CORE_ARENA_SHRINK=true \
+            voicevox-go:smoke
+
+          for i in $(seq 1 30); do
+            if curl -fsS --unix-socket "${sock_dir}/vv-conc.sock" http://localhost/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS --unix-socket "${sock_dir}/vv-conc.sock" http://localhost/v1/status | jq -e '.concurrent_sessions == true and .max_concurrent_synth == 4 and .synth_concurrency_per_vvm == 4 and .in_flight == 0'
+
+          pids=""
+          for k in 1 2 3 4; do
+            curl -fsS --unix-socket "${sock_dir}/vv-conc.sock" -X POST http://localhost/v1/tts \
+              -H 'Content-Type: application/json' \
+              -d "{\"text\":\"並列共有重み合成テストの${k}番目なのだ。\",\"style_id\":3,\"output_format\":\"wav\"}" \
+              -o "/tmp/conc_${k}.wav" &
+            pids="$pids $!"
+          done
+          for pid in $pids; do
+            wait "$pid"
+          done
+          for k in 1 2 3 4; do
+            head -c 4 "/tmp/conc_${k}.wav" | grep -q 'RIFF'
+          done
+
+          pids=""
+          for k in 1 2 3 4; do
+            curl -fsS --unix-socket "${sock_dir}/vv-conc.sock" -X POST http://localhost/v1/tts \
+              -H 'Content-Type: application/json' \
+              -d "{\"text\":\"ストリーミング並列テスト${k}番目なのだ。\",\"style_id\":3,\"output_format\":\"length_prefixed_opus\",\"stream\":true}" \
+              -o "/tmp/conc_${k}.opus" &
+            pids="$pids $!"
+          done
+          for pid in $pids; do
+            wait "$pid"
+          done
+          for k in 1 2 3 4; do
+            test -s "/tmp/conc_${k}.opus"
+          done
+          curl -fsS --unix-socket "${sock_dir}/vv-conc.sock" http://localhost/v1/status | jq -e '.loaded_slots == 1 and .in_flight == 0'
+
+          curl -fsS --unix-socket "${sock_dir}/vv-conc.sock" -X POST http://localhost/v1/unload \
+            -H 'Content-Type: application/json' \
+            -d '{"all":true,"exit_when_idle":true}' | grep -q '"exiting":true'
+          exit_code=$(timeout 20 docker wait vv-concurrent)
+          test "$exit_code" -eq 0
+          test ! -e "${sock_dir}/vv-conc.sock"
 
   ci-ok:
     if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') }}

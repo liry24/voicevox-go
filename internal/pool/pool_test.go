@@ -1261,3 +1261,254 @@ func TestLeaseAcquireSynthGatePerVVMAndCancel(t *testing.T) {
 		t.Fatal("expected l2 to acquire same-VVM synth gate after l1 released")
 	}
 }
+
+func TestPoolAcquireSynthSlotGlobalCapEvictionAndClose(t *testing.T) {
+	env := newTestPoolEnv(t, 3, func(cfg *Config) {
+		cfg.BaseSlots = 3
+		cfg.MaxSlots = 3
+		cfg.ConcurrentSessions = true
+		cfg.MaxConcurrentSynth = 4
+		cfg.SynthConcurrencyPerVVM = 4
+	})
+	ctx := context.Background()
+
+	st := env.pool.Status()
+	if !st.ConcurrentSessions || st.MaxConcurrentSynth != 4 || st.SynthConcurrencyPerVVM != 4 || st.InFlight != 0 {
+		t.Fatalf("unexpected initial status concurrency fields: %+v", st)
+	}
+
+	// Acquire a VVM slot, then release its lease so it is loaded and idle.
+	warmLease, err := env.pool.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	warmLease.Release()
+
+	// Fill all 4 global synthesis permits (without holding any VVM slot leases).
+	releases := make([]func(), 0, 4)
+	for i := range 4 {
+		rel, err := env.pool.AcquireSynthSlot(ctx)
+		if err != nil {
+			t.Fatalf("AcquireSynthSlot #%d: %v", i, err)
+		}
+		releases = append(releases, rel)
+	}
+
+	if st := env.pool.Status(); st.InFlight != 4 {
+		t.Fatalf("InFlight = %d, want 4", st.InFlight)
+	}
+	if env.pool.IsIdle() {
+		t.Fatal("expected pool not idle while global synthesis permits are held")
+	}
+
+	// 5th caller blocks on global semaphore and honors context cancellation without touching VVM slot.inFlight.
+	cancelCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if _, err := env.pool.AcquireSynthSlot(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on 5th global synth slot, got %v", err)
+	}
+
+	// Start a queued waiter on the global cap; UnloadAll MUST unload the idle VVM immediately (no starvation).
+	waiterDone := make(chan error, 1)
+	go func() {
+		rel, wErr := env.pool.AcquireSynthSlot(ctx)
+		if wErr == nil {
+			rel()
+		}
+		waiterDone <- wErr
+	}()
+
+	unloadRes, err := env.pool.UnloadAll()
+	if err != nil {
+		t.Fatalf("UnloadAll while global cap saturated: %v", err)
+	}
+	if len(unloadRes.Unloaded) != 1 || len(unloadRes.Deferred) != 0 {
+		t.Fatalf("expected immediate unload without waiter starvation, got %+v", unloadRes)
+	}
+
+	// Releasing permits idempotently unblocks the waiter and returns InFlight to 0.
+	releases[0]()
+	releases[0]() // idempotent second call
+	select {
+	case wErr := <-waiterDone:
+		if wErr != nil {
+			t.Fatalf("queued AcquireSynthSlot waiter failed: %v", wErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued AcquireSynthSlot waiter did not unblock after permit release")
+	}
+	for _, rel := range releases[1:] {
+		rel()
+	}
+	if st := env.pool.Status(); st.InFlight != 0 {
+		t.Fatalf("InFlight after releases = %d, want 0", st.InFlight)
+	}
+	if !env.pool.IsIdle() {
+		t.Fatal("expected pool idle after all slots unloaded and all global permits released")
+	}
+
+	// Verify Pool.Close() wakes both AcquireSynthSlot and Lease.AcquireSynthGate waiters with ErrClosed.
+	closeEnv := newTestPoolEnv(t, 1, func(cfg *Config) {
+		cfg.BaseSlots = 1
+		cfg.MaxSlots = 1
+		cfg.MaxConcurrentSynth = 1
+		cfg.SynthConcurrencyPerVVM = 1
+	})
+	relGlobal, err := closeEnv.pool.AcquireSynthSlot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1, err := closeEnv.pool.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2, err := closeEnv.pool.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relGate, err := l1.AcquireSynthGate(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	globalWaitErr := make(chan error, 1)
+	go func() {
+		_, e := closeEnv.pool.AcquireSynthSlot(ctx)
+		globalWaitErr <- e
+	}()
+	gateWaitErr := make(chan error, 1)
+	go func() {
+		_, e := l2.AcquireSynthGate(ctx)
+		gateWaitErr <- e
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	if err := closeEnv.pool.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-globalWaitErr:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("global waiter err = %v, want ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("global waiter did not wake on Pool.Close()")
+	}
+	select {
+	case err := <-gateWaitErr:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("gate waiter err = %v, want ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("gate waiter did not wake on Pool.Close()")
+	}
+	relGate()
+	l2.Release()
+	l1.Release()
+	relGlobal()
+}
+
+func TestPoolSynthConcurrencyPerVVMSharedWeight(t *testing.T) {
+	env := newTestPoolEnv(t, 1, func(cfg *Config) {
+		cfg.BaseSlots = 1
+		cfg.MaxSlots = 1
+		cfg.ConcurrentSessions = true
+		cfg.MaxConcurrentSynth = 4
+		cfg.SynthConcurrencyPerVVM = 4
+	})
+	ctx := context.Background()
+
+	leases := make([]*Lease, 5)
+	for i := range 5 {
+		l, err := env.pool.Acquire(ctx, 0)
+		if err != nil {
+			t.Fatalf("Acquire #%d: %v", i, err)
+		}
+		leases[i] = l
+		defer l.Release()
+	}
+
+	// Up to 4 leases share the same VVM's synthGate simultaneously.
+	rels := make([]func(), 4)
+	for i := range 4 {
+		r, err := leases[i].AcquireSynthGate(ctx)
+		if err != nil {
+			t.Fatalf("AcquireSynthGate #%d: %v", i, err)
+		}
+		rels[i] = r
+	}
+
+	// 5th lease on the same VVM blocks while 4 are active.
+	cancelCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if _, err := leases[4].AcquireSynthGate(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for 5th same-VVM synth gate caller, got %v", err)
+	}
+
+	// Releasing one unblocks the 5th.
+	rels[0]()
+	r5, err := leases[4].AcquireSynthGate(ctx)
+	if err != nil {
+		t.Fatalf("5th AcquireSynthGate after release: %v", err)
+	}
+	r5()
+	for _, r := range rels[1:] {
+		r()
+	}
+}
+
+func TestPoolRSSAllowsBurstDeductsInFlightScratch(t *testing.T) {
+	env := newTestPoolEnv(t, 3, func(cfg *Config) {
+		cfg.BaseSlots = 1
+		cfg.MaxSlots = 2
+		cfg.MaxRSSMB = 1024
+		cfg.ConcurrentSessions = true
+		cfg.MaxConcurrentSynth = 4
+		cfg.SynthConcurrencyPerVVM = 4
+	})
+	ctx := context.Background()
+
+	// Load VVM 0 and hold 4 active synthesis gates (4 * 95 = 380 MiB transient scratch).
+	leases := make([]*Lease, 4)
+	rels := make([]func(), 4)
+	for i := range 4 {
+		l, err := env.pool.Acquire(ctx, 0)
+		if err != nil {
+			t.Fatalf("Acquire VVM 0 #%d: %v", i, err)
+		}
+		leases[i] = l
+		r, err := l.AcquireSynthGate(ctx)
+		if err != nil {
+			t.Fatalf("AcquireSynthGate #%d: %v", i, err)
+		}
+		rels[i] = r
+	}
+
+	// Total live RSS = 1200 MiB (> MaxRSSMB 1024), but steady RSS = 1200 - 380 = 820,
+	// 820 + 90 = 910 <= 1024 -> bursting to a 2nd VVM MUST be allowed.
+	env.reclaimer.rssMB.Store(1200)
+	lBurst, err := env.pool.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatalf("Acquire burst VVM 1 during 4-way active synth: %v", err)
+	}
+	lBurst.Release()
+	if st := env.pool.Status(); st.LoadedSlots != 2 {
+		t.Fatalf("LoadedSlots = %d, want 2 (burst allowed after scratch deduction)", st.LoadedSlots)
+	}
+
+	// Steady RSS still enforced: live RSS = 1350 -> effective = 970, 970 + 90 = 1060 > 1024 -> suppressed.
+	env.reclaimer.rssMB.Store(1350)
+	if env.pool.rssAllowsBurst() {
+		t.Fatal("expected rssAllowsBurst() == false when effective steady RSS + headroom > MaxRSSMB")
+	}
+
+	// Release all active synth gates -> activeExecSynth == 0; live RSS = 1000 (1000+90 > 1024) must suppress burst.
+	for i := range 4 {
+		rels[i]()
+		leases[i].Release()
+	}
+	env.reclaimer.rssMB.Store(1000)
+	if env.pool.rssAllowsBurst() {
+		t.Fatal("expected rssAllowsBurst() == false when activeExecSynth == 0 and rss + headroom > MaxRSSMB")
+	}
+}

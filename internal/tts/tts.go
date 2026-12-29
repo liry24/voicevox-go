@@ -235,23 +235,24 @@ func (s *Service) Validate(req Request) (Request, error) {
 		chunks            []string
 		chunkSentenceEnds []bool
 	)
+	var splitChunks []chunker.StreamChunk
 	if req.Stream && req.OutputFormat == FormatLengthPrefixedOpus {
-		streamChunks := chunker.SplitForStreamingChunksWithLimits(
+		splitChunks = chunker.SplitForStreamingChunksWithLimits(
 			req.Text,
 			s.maxChunkRunes,
 			s.tuning.streamMinChunkRunes,
 			s.tuning.streamMaxMergedRunes,
 		)
-		if len(streamChunks) > 0 {
-			chunks = make([]string, len(streamChunks))
-			chunkSentenceEnds = make([]bool, len(streamChunks))
-			for i, sc := range streamChunks {
-				chunks[i] = sc.Text
-				chunkSentenceEnds[i] = sc.SentenceEnd
-			}
-		}
 	} else {
-		chunks = chunker.Split(req.Text, s.maxChunkRunes)
+		splitChunks = chunker.SplitChunks(req.Text, s.maxChunkRunes)
+	}
+	if len(splitChunks) > 0 {
+		chunks = make([]string, len(splitChunks))
+		chunkSentenceEnds = make([]bool, len(splitChunks))
+		for i, sc := range splitChunks {
+			chunks[i] = sc.Text
+			chunkSentenceEnds[i] = sc.SentenceEnd
+		}
 	}
 	if len(chunks) == 0 {
 		return Request{}, &ValidationError{Msg: "text must not be empty"}
@@ -384,7 +385,7 @@ func (s *Service) acquireAndPrepare(ctx context.Context, req Request) (*pool.Lea
 		}
 		sStart := time.Now()
 		if useRenderPCM {
-			err = s.renderPCMWith(patched, styleID, validateAndCall)
+			err = s.renderPCMWith(cctx, patched, styleID, validateAndCall)
 			if errors.Is(err, core.ErrStyleNotFound) {
 				// Defensive fallback to Synthesis if a model lacks StreamingTalkDomain at runtime.
 				err = s.synthesizePCMWith(patched, styleID, validateAndCall)
@@ -468,6 +469,12 @@ func (s *Service) acquireAndPrepareStream(ctx context.Context, req Request) (*po
 // SynthesizeBuffered synthesizes all chunks into a single WAV (single-copy with 44-byte header
 // prefix) or length-prefixed Opus payload, releasing the VVM slot lease before returning.
 func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, *Metrics, error) {
+	releaseGlobal, err := s.pool.AcquireSynthSlot(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer releaseGlobal()
+
 	lease, metrics, synthChunkWith, err := s.acquireAndPrepare(ctx, req)
 	if err != nil {
 		return nil, nil, err
@@ -492,6 +499,7 @@ func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, 
 		}
 		releaseGate()
 		lease.Release()
+		releaseGlobal()
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
@@ -533,9 +541,10 @@ func (s *Service) SynthesizeBuffered(ctx context.Context, req Request) ([]byte, 
 		}
 	}
 
-	// Release the per-VVM gate and VVM slot lease before flushing the final Opus frame.
+	// Release the per-VVM gate, VVM slot lease, and global synthesis permit before flushing the final Opus frame.
 	releaseGate()
 	lease.Release()
+	releaseGlobal()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -574,8 +583,14 @@ func (s *Service) StreamOpus(
 	onStart func(singleChunk bool, metrics *Metrics) error,
 	onChunk func(opusBytes []byte) error,
 ) (committed bool, metrics *Metrics, err error) {
+	releaseGlobal, err := s.pool.AcquireSynthSlot(ctx)
+	if err != nil {
+		return false, nil, err
+	}
+
 	lease, metrics, synthChunkStreamWith, err := s.acquireAndPrepareStream(ctx, req)
 	if err != nil {
+		releaseGlobal()
 		return false, nil, err
 	}
 
@@ -587,6 +602,7 @@ func (s *Service) StreamOpus(
 	go func() {
 		defer close(done)
 		defer close(ch)
+		defer releaseGlobal()
 		defer lease.Release()
 		releaseGate, gateErr := lease.AcquireSynthGate(pipeCtx)
 		if gateErr != nil {
@@ -740,14 +756,17 @@ func (s *Service) renderPCMStreamScheduledWith(
 	if se, ok := s.engine.(core.StreamingPCMEngine); ok {
 		return se.RenderPCMStreamWith(ctx, patched, styleID, true, first, next, fn)
 	}
-	return s.renderPCMWith(patched, styleID, func(pcm []byte) error {
+	return s.renderPCMWith(ctx, patched, styleID, func(pcm []byte) error {
 		return fn(pcm, true)
 	})
 }
 
-func (s *Service) renderPCMWith(patched []byte, styleID uint32, fn func(pcm []byte) error) error {
+func (s *Service) renderPCMWith(ctx context.Context, patched []byte, styleID uint32, fn func(pcm []byte) error) error {
 	if be, ok := s.engine.(core.BorrowedEngine); ok {
-		return be.RenderPCMWith(patched, styleID, true, fn)
+		return be.RenderPCMWith(ctx, patched, styleID, true, fn)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	pcm, err := s.engine.RenderPCM(patched, styleID, true)
 	if err != nil {

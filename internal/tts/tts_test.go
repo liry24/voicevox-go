@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -138,7 +139,12 @@ func (e *streamingStubEngine) RenderPCM(_ []byte, _ uint32, _ bool) ([]byte, err
 	return makeDeterministicFramesPCM(frames), nil
 }
 
-func (e *streamingStubEngine) RenderPCMWith(q []byte, styleID uint32, upspeak bool, fn func(pcm []byte) error) error {
+func (e *streamingStubEngine) RenderPCMWith(ctx context.Context, q []byte, styleID uint32, upspeak bool, fn func(pcm []byte) error) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	pcm, err := e.RenderPCM(q, styleID, upspeak)
 	if err != nil {
 		return err
@@ -964,4 +970,418 @@ func TestStreamOpusPerVVMSynthGateSerializesSameVVMAndAllowsCrossVVM(t *testing.
 		}
 		assertSlotsIdle(t, p)
 	})
+}
+
+func TestBufferedMultiChunkPreservesSentenceEndPause(t *testing.T) {
+	dir := t.TempDir()
+	vvmPath := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(vvmPath, []byte("stub0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{
+			"name": "ずんだもん",
+			"speaker_uuid": "u0",
+			"version": "0.17.1",
+			"styles": [{"name": "ノーマル", "id": 3, "type": "streaming_talk"}]
+		}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var capturedQueries []string
+	base := &streamingStubEngine{
+		idByPath:      map[string]core.ModelID{vvmPath: id0},
+		loaded:        make(map[core.ModelID]bool),
+		framesPerCall: 20,
+	}
+	eng := &capturingBufferedEngine{
+		streamingStubEngine: base,
+		onRender: func(ctx context.Context, q []byte, _ uint32) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			mu.Lock()
+			capturedQueries = append(capturedQueries, string(q))
+			mu.Unlock()
+			return nil
+		},
+	}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	t.Cleanup(func() { _ = p.Close() })
+	svc := New(Config{
+		Catalog:       cat,
+		Pool:          p,
+		Engine:        eng,
+		MaxChunkRunes: 25,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+	t.Cleanup(func() { _ = svc.Close() })
+
+	parseLengths := func(raw string) (float64, float64) {
+		t.Helper()
+		var q struct {
+			Pre  float64 `json:"prePhonemeLength"`
+			Post float64 `json:"postPhonemeLength"`
+		}
+		if err := json.Unmarshal([]byte(raw), &q); err != nil {
+			t.Fatalf("unmarshal audio_query %q: %v", raw, err)
+		}
+		return q.Pre, q.Post
+	}
+
+	// 1. Multi-chunk buffered synthesis split at sentence boundary preserves InterSentencePauseLength on chunk 0.
+	sentText := "これは最初の少し長めのテスト文です。これは二番目の少し長めのテスト文です。"
+	req, err := svc.Validate(Request{
+		Text:         sentText,
+		StyleID:      3,
+		SpeedScale:   1.0,
+		OutputFormat: FormatWAV,
+		Stream:       false,
+	})
+	if err != nil {
+		t.Fatalf("Validate sentence: %v", err)
+	}
+	if len(req.Chunks) != 2 || len(req.ChunkSentenceEnds) != 2 || !req.ChunkSentenceEnds[0] {
+		t.Fatalf("expected 2 chunks with SentenceEnd[0]=true, got chunks=%q ends=%v", req.Chunks, req.ChunkSentenceEnds)
+	}
+	if _, _, err := svc.SynthesizeBuffered(context.Background(), req); err != nil {
+		t.Fatalf("SynthesizeBuffered sentence: %v", err)
+	}
+	if len(capturedQueries) != 2 {
+		t.Fatalf("expected 2 captured queries, got %d", len(capturedQueries))
+	}
+	if _, post0 := parseLengths(capturedQueries[0]); post0 != InterSentencePauseLength {
+		t.Fatalf("chunk 0 postPhonemeLength = %v, want %v", post0, InterSentencePauseLength)
+	}
+	if pre1, _ := parseLengths(capturedQueries[1]); pre1 != 0 {
+		t.Fatalf("chunk 1 prePhonemeLength = %v, want 0", pre1)
+	}
+
+	// 2. Clause-level mid-sentence split keeps postPhonemeLength=0 on chunk 0.
+	capturedQueries = nil
+	clauseText := "これはとても長い読点区切りの前半部分、これはとても長い後半部分です。"
+	reqClause, err := svc.Validate(Request{
+		Text:         clauseText,
+		StyleID:      3,
+		SpeedScale:   1.0,
+		OutputFormat: FormatWAV,
+		Stream:       false,
+	})
+	if err != nil {
+		t.Fatalf("Validate clause: %v", err)
+	}
+	if len(reqClause.Chunks) != 2 || reqClause.ChunkSentenceEnds[0] {
+		t.Fatalf("expected 2 chunks with SentenceEnd[0]=false, got chunks=%q ends=%v", reqClause.Chunks, reqClause.ChunkSentenceEnds)
+	}
+	if _, _, err := svc.SynthesizeBuffered(context.Background(), reqClause); err != nil {
+		t.Fatalf("SynthesizeBuffered clause: %v", err)
+	}
+	if len(capturedQueries) != 2 {
+		t.Fatalf("expected 2 clause captured queries, got %d", len(capturedQueries))
+	}
+	if _, post0 := parseLengths(capturedQueries[0]); post0 != 0 {
+		t.Fatalf("clause chunk 0 postPhonemeLength = %v, want 0", post0)
+	}
+	assertSlotsIdle(t, p)
+}
+
+type capturingBufferedEngine struct {
+	*streamingStubEngine
+	onRender func(ctx context.Context, q []byte, styleID uint32) error
+}
+
+func (e *capturingBufferedEngine) RenderPCMWith(ctx context.Context, q []byte, styleID uint32, upspeak bool, fn func(pcm []byte) error) error {
+	if e.onRender != nil {
+		if err := e.onRender(ctx, q, styleID); err != nil {
+			return err
+		}
+	}
+	return e.streamingStubEngine.RenderPCMWith(ctx, q, styleID, upspeak, fn)
+}
+
+func TestBufferedRenderPCMWithContextCancellation(t *testing.T) {
+	dir := t.TempDir()
+	vvmPath := filepath.Join(dir, "0.vvm")
+	if err := os.WriteFile(vvmPath, []byte("stub0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id0, _ := core.ParseModelID("11111111-1111-1111-1111-111111111111")
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(string) (core.ModelID, string, error) {
+		return id0, `[{
+			"name": "ずんだもん",
+			"speaker_uuid": "u0",
+			"version": "0.17.1",
+			"styles": [{"name": "ノーマル", "id": 3, "type": "streaming_talk"}]
+		}]`, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var sawCanceled atomic.Bool
+	base := &streamingStubEngine{
+		idByPath:      map[string]core.ModelID{vvmPath: id0},
+		loaded:        make(map[core.ModelID]bool),
+		framesPerCall: 20,
+	}
+	eng := &capturingBufferedEngine{
+		streamingStubEngine: base,
+		onRender: func(rctx context.Context, _ []byte, _ uint32) error {
+			cancel()
+			if err := rctx.Err(); err != nil {
+				sawCanceled.Store(true)
+				return err
+			}
+			return nil
+		},
+	}
+	p := pool.New(cat, eng, &stubReclaimer{}, pool.DefaultConfig())
+	t.Cleanup(func() { _ = p.Close() })
+	svc := New(Config{
+		Catalog: cat,
+		Pool:    p,
+		Engine:  eng,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+	t.Cleanup(func() { _ = svc.Close() })
+
+	req, err := svc.Validate(Request{Text: "キャンセルテスト。", StyleID: 3, SpeedScale: 1.0, OutputFormat: FormatWAV})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.SynthesizeBuffered(ctx, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SynthesizeBuffered err = %v, want context.Canceled", err)
+	}
+	if !sawCanceled.Load() {
+		t.Fatal("expected RenderPCMWith to receive caller context")
+	}
+	if st := p.Status(); st.InFlight != 0 {
+		t.Fatalf("InFlight = %d, want 0 after cancel", st.InFlight)
+	}
+	assertSlotsIdle(t, p)
+}
+
+func TestSharedWeightConcurrentSameVVMAndCrossVVMCapRace(t *testing.T) {
+	dir := t.TempDir()
+	paths := make([]string, 3)
+	ids := make([]core.ModelID, 3)
+	for i := range 3 {
+		paths[i] = filepath.Join(dir, fmt.Sprintf("%d.vvm", i))
+		if err := os.WriteFile(paths[i], []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ids[i], _ = core.ParseModelID(fmt.Sprintf("11111111-1111-1111-1111-1111111111%02x", i+1))
+	}
+	styleIDs := []uint32{3, 26, 40}
+	cat, err := catalog.ScanDir(dir, catalog.InspectorFunc(func(path string) (core.ModelID, string, error) {
+		for i, p := range paths {
+			if p == path {
+				return ids[i], fmt.Sprintf(`[{
+					"name": "speaker-%d",
+					"speaker_uuid": "u-%d",
+					"version": "0.17.1",
+					"styles": [{"name": "ノーマル", "id": %d, "type": "streaming_talk"}]
+				}]`, i, i, styleIDs[i]), nil
+			}
+		}
+		return core.ModelID{}, "", fmt.Errorf("unknown path %s", path)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	idByPath := map[string]core.ModelID{paths[0]: ids[0], paths[1]: ids[1], paths[2]: ids[2]}
+	base := &streamingStubEngine{
+		idByPath:      idByPath,
+		loaded:        make(map[core.ModelID]bool),
+		framesPerCall: 90,
+	}
+
+	// Barrier verifies 4 concurrent requests on the SAME VVM actually overlap in shared-weight mode.
+	var activeGlobal atomic.Int32
+	var maxGlobal atomic.Int32
+	var activeSameVVM atomic.Int32
+	var maxSameVVM atomic.Int32
+	fourSameEntered := make(chan struct{})
+	var fourOnce sync.Once
+
+	recordPeak := func(cur int32, dst *atomic.Int32) {
+		for {
+			prev := dst.Load()
+			if cur <= prev || dst.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+	}
+
+	var barrierPhase atomic.Bool
+	barrierPhase.Store(true)
+	hook := func(ctx context.Context, styleID uint32) error {
+		g := activeGlobal.Add(1)
+		recordPeak(g, &maxGlobal)
+		defer activeGlobal.Add(-1)
+
+		if barrierPhase.Load() && styleID == styleIDs[0] {
+			s := activeSameVVM.Add(1)
+			recordPeak(s, &maxSameVVM)
+			defer activeSameVVM.Add(-1)
+			if s == 4 {
+				fourOnce.Do(func() { close(fourSameEntered) })
+			}
+			select {
+			case <-fourSameEntered:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		select {
+		case <-time.After(8 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	eng := &concurrentTestEngine{
+		scheduledStubEngine: &scheduledStubEngine{
+			streamingStubEngine: base,
+			onScheduledRun:      hook,
+		},
+		onBufferedRun: hook,
+	}
+
+	cfg := pool.DefaultConfig()
+	cfg.BaseSlots = 3
+	cfg.MaxSlots = 3
+	cfg.ConcurrentSessions = true
+	cfg.MaxConcurrentSynth = 4
+	cfg.SynthConcurrencyPerVVM = 4
+	p := pool.New(cat, eng, &stubReclaimer{}, cfg)
+	t.Cleanup(func() { _ = p.Close() })
+
+	svc := New(Config{
+		Catalog: cat,
+		Pool:    p,
+		Engine:  eng,
+		OpusFactory: func(bitrate int) (opus.Encoder, error) {
+			return &stubOpusEncoder{bitrate: bitrate}, nil
+		},
+	})
+	t.Cleanup(func() { _ = svc.Close() })
+
+	// Phase 1: 4 concurrent buffered requests on the SAME VVM must run simultaneously.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for i := range 4 {
+		req, err := svc.Validate(Request{
+			Text:         fmt.Sprintf("同一モデル並列テスト%d。", i),
+			StyleID:      styleIDs[0],
+			SpeedScale:   1.0,
+			OutputFormat: FormatWAV,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(r Request) {
+			defer wg.Done()
+			_, _, e := svc.SynthesizeBuffered(ctx, r)
+			errCh <- e
+		}(req)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("same-VVM 4-way buffered synth error: %v", err)
+		}
+	}
+	if got := maxSameVVM.Load(); got != 4 {
+		t.Fatalf("maxSameVVM concurrent = %d, want 4", got)
+	}
+
+	// Phase 2: 12 concurrent requests across all 3 VVMs (buffered + streaming + client disconnects)
+	// combined with concurrent UnloadAll MUST never exceed global cap = 4 and must finish race-free.
+	barrierPhase.Store(false)
+	var wg2 sync.WaitGroup
+	for i := range 12 {
+		sid := styleIDs[i%3]
+		streamMode := i%2 == 0
+		cancelEarly := i%4 == 3
+		req, err := svc.Validate(Request{
+			Text:         fmt.Sprintf("混在負荷テスト%d。", i),
+			StyleID:      sid,
+			SpeedScale:   1.0,
+			OutputFormat: FormatLengthPrefixedOpus,
+			Stream:       streamMode,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg2.Add(1)
+		go func(r Request, stream, abort bool) {
+			defer wg2.Done()
+			rctx := ctx
+			var rcancel context.CancelFunc
+			if abort {
+				rctx, rcancel = context.WithTimeout(ctx, 5*time.Millisecond)
+				defer rcancel()
+			}
+			if stream {
+				_, _, e := svc.StreamOpus(rctx, r, func(bool, *Metrics) error { return nil }, func([]byte) error { return nil })
+				if e != nil && !abort {
+					t.Errorf("unexpected stream error: %v", e)
+				}
+			} else {
+				_, _, e := svc.SynthesizeBuffered(rctx, r)
+				if e != nil && !abort {
+					t.Errorf("unexpected buffered error: %v", e)
+				}
+			}
+		}(req, streamMode, cancelEarly)
+	}
+	// Concurrent UnloadAll while requests are active.
+	wg2.Add(1)
+	go func() {
+		defer wg2.Done()
+		time.Sleep(10 * time.Millisecond)
+		if _, uErr := p.UnloadAll(); uErr != nil {
+			t.Errorf("concurrent UnloadAll error: %v", uErr)
+		}
+	}()
+	wg2.Wait()
+
+	if got := maxGlobal.Load(); got > 4 {
+		t.Fatalf("global concurrent synthesis exceeded cap=4: peak=%d", got)
+	}
+	if st := p.Status(); st.InFlight != 0 {
+		t.Fatalf("InFlight = %d after mixed race workload, want 0", st.InFlight)
+	}
+	assertSlotsIdle(t, p)
+}
+
+type concurrentTestEngine struct {
+	*scheduledStubEngine
+	onBufferedRun func(ctx context.Context, styleID uint32) error
+}
+
+func (e *concurrentTestEngine) RenderPCMWith(ctx context.Context, q []byte, styleID uint32, upspeak bool, fn func(pcm []byte) error) error {
+	if e.onBufferedRun != nil {
+		if err := e.onBufferedRun(ctx, styleID); err != nil {
+			return err
+		}
+	}
+	return e.scheduledStubEngine.RenderPCMWith(ctx, q, styleID, upspeak, fn)
 }

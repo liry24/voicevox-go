@@ -206,3 +206,121 @@ func TestLoadConfigWorkerAndLazyValidationErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigConcurrencySettings(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg, err := LoadConfig(func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("LoadConfig defaults: %v", err)
+		}
+		if cfg.ConcurrentSessions || cfg.MaxConcurrentSynth != 4 || cfg.SynthConcurrencyPerVVM != 1 {
+			t.Fatalf("unexpected concurrency defaults: concurrent=%v max=%d perVVM=%d",
+				cfg.ConcurrentSessions, cfg.MaxConcurrentSynth, cfg.SynthConcurrencyPerVVM)
+		}
+	})
+
+	t.Run("concurrent sessions auto-defaults per-VVM cap", func(t *testing.T) {
+		cfg, err := LoadConfig(func(k string) string {
+			if k == "VV_CORE_CONCURRENT_SESSIONS" {
+				return "true"
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("LoadConfig concurrent=true: %v", err)
+		}
+		if !cfg.ConcurrentSessions || cfg.MaxConcurrentSynth != 4 || cfg.SynthConcurrencyPerVVM != 4 {
+			t.Fatalf("got concurrent=%v max=%d perVVM=%d, want true/4/4",
+				cfg.ConcurrentSessions, cfg.MaxConcurrentSynth, cfg.SynthConcurrencyPerVVM)
+		}
+
+		// Capped by smaller VV_MAX_CONCURRENT_SYNTH.
+		cfg2, err := LoadConfig(func(k string) string {
+			switch k {
+			case "VV_CORE_CONCURRENT_SESSIONS":
+				return "1"
+			case "VV_MAX_CONCURRENT_SYNTH":
+				return "2"
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("LoadConfig concurrent=1 max=2: %v", err)
+		}
+		if !cfg2.ConcurrentSessions || cfg2.MaxConcurrentSynth != 2 || cfg2.SynthConcurrencyPerVVM != 2 {
+			t.Fatalf("got concurrent=%v max=%d perVVM=%d, want true/2/2",
+				cfg2.ConcurrentSessions, cfg2.MaxConcurrentSynth, cfg2.SynthConcurrencyPerVVM)
+		}
+
+		// Auto-default stays capped at 4 when VV_MAX_CONCURRENT_SYNTH > 4 unless explicitly overridden.
+		cfg3, err := LoadConfig(func(k string) string {
+			switch k {
+			case "VV_CORE_CONCURRENT_SESSIONS":
+				return "yes"
+			case "VV_MAX_CONCURRENT_SYNTH":
+				return "8"
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("LoadConfig concurrent=yes max=8: %v", err)
+		}
+		if cfg3.MaxConcurrentSynth != 8 || cfg3.SynthConcurrencyPerVVM != 4 {
+			t.Fatalf("got max=%d perVVM=%d, want 8/4", cfg3.MaxConcurrentSynth, cfg3.SynthConcurrencyPerVVM)
+		}
+
+		// Explicit per-VVM override below max is respected.
+		cfg4, err := LoadConfig(func(k string) string {
+			switch k {
+			case "VV_CORE_CONCURRENT_SESSIONS":
+				return "on"
+			case "VV_MAX_CONCURRENT_SYNTH":
+				return "6"
+			case "VV_SYNTH_CONCURRENCY_PER_VVM":
+				return "2"
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("LoadConfig explicit per-VVM: %v", err)
+		}
+		if cfg4.MaxConcurrentSynth != 6 || cfg4.SynthConcurrencyPerVVM != 2 {
+			t.Fatalf("got max=%d perVVM=%d, want 6/2", cfg4.MaxConcurrentSynth, cfg4.SynthConcurrencyPerVVM)
+		}
+	})
+
+	t.Run("invalid VV_CORE_CONCURRENT_SESSIONS falls back to false like voicevox_core", func(t *testing.T) {
+		cfg, err := LoadConfig(func(k string) string {
+			if k == "VV_CORE_CONCURRENT_SESSIONS" {
+				return "not-a-bool"
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("expected invalid VV_CORE_CONCURRENT_SESSIONS to fall back to false, got err=%v", err)
+		}
+		if cfg.ConcurrentSessions || cfg.SynthConcurrencyPerVVM != 1 {
+			t.Fatalf("got concurrent=%v perVVM=%d, want false/1", cfg.ConcurrentSessions, cfg.SynthConcurrencyPerVVM)
+		}
+	})
+
+	t.Run("validation errors", func(t *testing.T) {
+		badCases := []map[string]string{
+			{"VV_MAX_CONCURRENT_SYNTH": "0"},
+			{"VV_MAX_CONCURRENT_SYNTH": "-1"},
+			{"VV_MAX_CONCURRENT_SYNTH": "65"},
+			{"VV_SYNTH_CONCURRENCY_PER_VVM": "0"},
+			{"VV_SYNTH_CONCURRENCY_PER_VVM": "2"},
+			{"VV_CORE_CONCURRENT_SESSIONS": "false", "VV_SYNTH_CONCURRENCY_PER_VVM": "2"},
+			{"VV_CORE_CONCURRENT_SESSIONS": "true", "VV_MAX_CONCURRENT_SYNTH": "2", "VV_SYNTH_CONCURRENCY_PER_VVM": "3"},
+		}
+		for _, env := range badCases {
+			if _, err := LoadConfig(func(k string) string { return env[k] }); err == nil {
+				t.Fatalf("expected validation error for %v", env)
+			}
+		}
+	})
+}

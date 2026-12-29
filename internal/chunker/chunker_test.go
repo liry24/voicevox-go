@@ -287,3 +287,55 @@ func TestSplitForStreaming(t *testing.T) {
 		}
 	})
 }
+
+func TestSplitChunksSentenceBoundaries(t *testing.T) {
+	t.Run("sentence boundary with closing quote preserves SentenceEnd", func(t *testing.T) {
+		s1 := "「" + strings.Repeat("あ", 50) + "。」"
+		s2 := strings.Repeat("い", 55) + "。"
+		got := SplitChunks(s1+s2, 95)
+		if len(got) != 2 || got[0].Text != s1 || !got[0].SentenceEnd || got[1].Text != s2 || !got[1].SentenceEnd {
+			t.Fatalf("unexpected sentence SplitChunks: %+v", got)
+		}
+	})
+
+	t.Run("clause punctuation split marks non-final chunk SentenceEnd=false", func(t *testing.T) {
+		p1 := strings.Repeat("か", 60) + "、"
+		p2 := strings.Repeat("き", 60) + "。"
+		got := SplitChunks(p1+p2, 95)
+		if len(got) != 2 || got[0].Text != p1 || got[0].SentenceEnd || got[1].Text != p2 || !got[1].SentenceEnd {
+			t.Fatalf("unexpected clause SplitChunks: %+v", got)
+		}
+	})
+
+	t.Run("hard cut marks intermediate chunks SentenceEnd=false and final true", func(t *testing.T) {
+		got := SplitChunks(strings.Repeat("漢", 250), 95)
+		if len(got) != 3 || got[0].SentenceEnd || got[1].SentenceEnd || !got[2].SentenceEnd {
+			t.Fatalf("unexpected hard-cut SplitChunks: %+v", got)
+		}
+	})
+
+	t.Run("paragraph split marks paragraph end SentenceEnd=true", func(t *testing.T) {
+		p1 := strings.Repeat("あ", 50)
+		p2 := strings.Repeat("い", 55)
+		got := SplitChunks(p1+"\r\n\r\n"+p2, 95)
+		if len(got) != 2 || !got[0].SentenceEnd || !got[1].SentenceEnd {
+			t.Fatalf("unexpected paragraph SplitChunks: %+v", got)
+		}
+	})
+
+	t.Run("quoted dialogue cut before Japanese quoting particle is not SentenceEnd", func(t *testing.T) {
+		q := "「" + strings.Repeat("あ", 15) + "？」"
+		tail := "と彼は静かに言った。"
+		got := SplitChunks(q+tail, 20)
+		if len(got) != 2 || got[0].Text != q || got[0].SentenceEnd || got[1].Text != tail || !got[1].SentenceEnd {
+			t.Fatalf("unexpected quoted-clause SplitChunks: %+v", got)
+		}
+	})
+
+	t.Run("sentence punct at exact maxRunes-1 before closing bracket is not SentenceEnd", func(t *testing.T) {
+		got := SplitChunks("あいうえおかきくけ。」と言った。", 10)
+		if len(got) != 2 || got[0].Text != "あいうえおかきくけ。" || got[0].SentenceEnd || got[1].Text != "」と言った。" || !got[1].SentenceEnd {
+			t.Fatalf("unexpected closing-bracket spill SplitChunks: %+v", got)
+		}
+	})
+}
