@@ -25,67 +25,72 @@ const (
 
 // Config holds all runtime parameters resolved from VV_* environment variables.
 type Config struct {
-	Host                string
-	Port                string
-	UnixSocket          string
-	UnixSocketMode      os.FileMode
-	WatchStdin          bool
-	IdleExitTTL         time.Duration
-	AllowExitOnUnload   bool
-	APIKey              string
-	CPUNumThreads       uint16
-	OnnxRuntimePath     string
-	OpenJtalkDicDir     string
-	ModelsDir           string
-	LazyVVMTier         string
-	LazyCacheDir        string
-	LazyCacheMaxMB      int
-	CacheVerifyMode     string
-	VVMBaseURL          string
-	AcquireWaitTimeout  time.Duration
-	BaseSlots           int
-	MaxSlots            int
-	BaseIdleTTL         time.Duration
-	BurstIdleTTL        time.Duration
-	MinDwellTTL         time.Duration
-	UnclaimedPrewarmTTL time.Duration
-	MaxRSSMB            int
-	PurgeOnEvict        bool
-	FreeOSMemOnIdle     bool
-	MaxChunkRunes       int
-	MaxTextRunes        int
-	MaxAudioQueryRunes  int
-	LogLevel            slog.Level
+	Host                   string
+	Port                   string
+	UnixSocket             string
+	UnixSocketMode         os.FileMode
+	WatchStdin             bool
+	IdleExitTTL            time.Duration
+	AllowExitOnUnload      bool
+	APIKey                 string
+	CPUNumThreads          uint16
+	OnnxRuntimePath        string
+	OpenJtalkDicDir        string
+	ModelsDir              string
+	LazyVVMTier            string
+	LazyCacheDir           string
+	LazyCacheMaxMB         int
+	CacheVerifyMode        string
+	VVMBaseURL             string
+	AcquireWaitTimeout     time.Duration
+	BaseSlots              int
+	MaxSlots               int
+	BaseIdleTTL            time.Duration
+	BurstIdleTTL           time.Duration
+	MinDwellTTL            time.Duration
+	UnclaimedPrewarmTTL    time.Duration
+	MaxRSSMB               int
+	MaxConcurrentSynth     int
+	SynthConcurrencyPerVVM int
+	ConcurrentSessions     bool
+	PurgeOnEvict           bool
+	FreeOSMemOnIdle        bool
+	MaxChunkRunes          int
+	MaxTextRunes           int
+	MaxAudioQueryRunes     int
+	LogLevel               slog.Level
 }
 
 // LoadConfig parses VV_* environment variables using getenv and validates invariants.
 func LoadConfig(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		Host:                "",
-		Port:                "50021",
-		UnixSocketMode:      0o600,
-		APIKey:              getenv("VV_API_KEY"),
-		CPUNumThreads:       core.DefaultCPUNumThreads,
-		OnnxRuntimePath:     core.DefaultOnnxRuntimePath,
-		OpenJtalkDicDir:     core.DefaultOpenJtalkDicDir,
-		ModelsDir:           "/var/lib/voicevox/models",
-		LazyCacheDir:        catalog.DefaultLazyCacheDir,
-		LazyCacheMaxMB:      catalog.DefaultLazyCacheMaxMB,
-		CacheVerifyMode:     catalog.DefaultCacheVerifyMode,
-		VVMBaseURL:          catalog.DefaultVVMBaseURL,
-		AcquireWaitTimeout:  pool.DefaultAcquireWaitTimeout,
-		BaseSlots:           pool.DefaultBaseSlots,
-		MaxSlots:            pool.DefaultMaxSlots,
-		BaseIdleTTL:         pool.DefaultBaseIdleTTL,
-		BurstIdleTTL:        pool.DefaultBurstIdleTTL,
-		MinDwellTTL:         pool.DefaultMinDwellTTL,
-		UnclaimedPrewarmTTL: pool.DefaultUnclaimedPrewarmTTL,
-		MaxRSSMB:            pool.DefaultMaxRSSMB,
-		PurgeOnEvict:        true,
-		FreeOSMemOnIdle:     true,
-		MaxChunkRunes:       chunker.DefaultMaxRunes,
-		MaxTextRunes:        server.DefaultMaxTextRunes,
-		LogLevel:            slog.LevelInfo,
+		Host:                   "",
+		Port:                   "50021",
+		UnixSocketMode:         0o600,
+		APIKey:                 getenv("VV_API_KEY"),
+		CPUNumThreads:          core.DefaultCPUNumThreads,
+		OnnxRuntimePath:        core.DefaultOnnxRuntimePath,
+		OpenJtalkDicDir:        core.DefaultOpenJtalkDicDir,
+		ModelsDir:              "/var/lib/voicevox/models",
+		LazyCacheDir:           catalog.DefaultLazyCacheDir,
+		LazyCacheMaxMB:         catalog.DefaultLazyCacheMaxMB,
+		CacheVerifyMode:        catalog.DefaultCacheVerifyMode,
+		VVMBaseURL:             catalog.DefaultVVMBaseURL,
+		AcquireWaitTimeout:     pool.DefaultAcquireWaitTimeout,
+		BaseSlots:              pool.DefaultBaseSlots,
+		MaxSlots:               pool.DefaultMaxSlots,
+		BaseIdleTTL:            pool.DefaultBaseIdleTTL,
+		BurstIdleTTL:           pool.DefaultBurstIdleTTL,
+		MinDwellTTL:            pool.DefaultMinDwellTTL,
+		UnclaimedPrewarmTTL:    pool.DefaultUnclaimedPrewarmTTL,
+		MaxRSSMB:               pool.DefaultMaxRSSMB,
+		MaxConcurrentSynth:     pool.DefaultMaxConcurrentSynth,
+		SynthConcurrencyPerVVM: pool.DefaultSynthConcurrencyPerVVM,
+		PurgeOnEvict:           true,
+		FreeOSMemOnIdle:        true,
+		MaxChunkRunes:          chunker.DefaultMaxRunes,
+		MaxTextRunes:           server.DefaultMaxTextRunes,
+		LogLevel:               slog.LevelInfo,
 	}
 
 	if v := getenv("VV_HOST"); v != "" {
@@ -217,6 +222,30 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if strings.TrimSpace(getenv("VV_MIN_DWELL_TTL")) != "" && cfg.MinDwellTTL == 0 {
 		cfg.MinDwellTTL = -1
+	}
+
+	// Mirror voicevox_core's VV_CORE_CONCURRENT_SESSIONS flag (ignoring invalid values just like
+	// voicevox_core's MemoryConfig::from_lookup, which falls back to false).
+	if raw := strings.TrimSpace(getenv("VV_CORE_CONCURRENT_SESSIONS")); raw != "" {
+		_ = parseBoolEnv(getenv, "VV_CORE_CONCURRENT_SESSIONS", &cfg.ConcurrentSessions)
+	}
+	if err := parsePositiveIntEnv(getenv, "VV_MAX_CONCURRENT_SYNTH", &cfg.MaxConcurrentSynth, 1); err != nil {
+		return cfg, err
+	}
+	if cfg.MaxConcurrentSynth > 64 {
+		return cfg, fmt.Errorf("VV_MAX_CONCURRENT_SYNTH (%d) must be <= 64", cfg.MaxConcurrentSynth)
+	}
+	if cfg.ConcurrentSessions {
+		cfg.SynthConcurrencyPerVVM = min(cfg.MaxConcurrentSynth, pool.DefaultMaxConcurrentSynth)
+	}
+	if err := parsePositiveIntEnv(getenv, "VV_SYNTH_CONCURRENCY_PER_VVM", &cfg.SynthConcurrencyPerVVM, 1); err != nil {
+		return cfg, err
+	}
+	if cfg.SynthConcurrencyPerVVM > 1 && !cfg.ConcurrentSessions {
+		return cfg, fmt.Errorf("VV_SYNTH_CONCURRENCY_PER_VVM (%d) > 1 requires VV_CORE_CONCURRENT_SESSIONS=true", cfg.SynthConcurrencyPerVVM)
+	}
+	if cfg.SynthConcurrencyPerVVM > cfg.MaxConcurrentSynth {
+		return cfg, fmt.Errorf("VV_SYNTH_CONCURRENCY_PER_VVM (%d) must be <= VV_MAX_CONCURRENT_SYNTH (%d)", cfg.SynthConcurrencyPerVVM, cfg.MaxConcurrentSynth)
 	}
 
 	if err := parseBoolEnv(getenv, "VV_PURGE_ON_EVICT", &cfg.PurgeOnEvict); err != nil {

@@ -137,7 +137,7 @@ type Engine interface {
 // Callers MUST NOT retain references to the slice passed to fn after fn returns.
 type BorrowedEngine interface {
 	SynthesisWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(wav []byte) error) error
-	RenderPCMWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error
+	RenderPCMWith(ctx context.Context, audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error
 }
 
 // StreamingPCMEngine is an optional Engine extension that computes VoicevoxAudioFeature once

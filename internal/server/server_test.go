@@ -436,12 +436,23 @@ func TestSurfaceAAndSurfaceB(t *testing.T) {
 	if eng.renderPCMCalls != 2 || eng.synthesisCalls != 0 {
 		t.Fatalf("expected renderPCMCalls=2 synthesisCalls=0, got render=%d syn=%d", eng.renderPCMCalls, eng.synthesisCalls)
 	}
-	// First chunk gets pre=0.25, post=0; second chunk gets pre=0, post=0.35.
-	if !strings.Contains(eng.seenSyntheses[0], `"prePhonemeLength":0.25`) || !strings.Contains(eng.seenSyntheses[0], `"postPhonemeLength":0`) {
-		t.Fatalf("chunk 0 phoneme lengths wrong: %s", eng.seenSyntheses[0])
+	// First chunk ends at a sentence boundary (pre=0.25, post=0.28 inter-sentence pause);
+	// second chunk gets pre=0, post=0.35.
+	var q0, q1 struct {
+		Pre  float64 `json:"prePhonemeLength"`
+		Post float64 `json:"postPhonemeLength"`
 	}
-	if !strings.Contains(eng.seenSyntheses[1], `"prePhonemeLength":0`) || !strings.Contains(eng.seenSyntheses[1], `"postPhonemeLength":0.35`) {
-		t.Fatalf("chunk 1 phoneme lengths wrong: %s", eng.seenSyntheses[1])
+	if err := json.Unmarshal([]byte(eng.seenSyntheses[0]), &q0); err != nil {
+		t.Fatalf("unmarshal chunk 0: %v", err)
+	}
+	if err := json.Unmarshal([]byte(eng.seenSyntheses[1]), &q1); err != nil {
+		t.Fatalf("unmarshal chunk 1: %v", err)
+	}
+	if q0.Pre != 0.25 || q0.Post != 0.28 {
+		t.Fatalf("chunk 0 phoneme lengths wrong: pre=%v post=%v (raw=%s)", q0.Pre, q0.Post, eng.seenSyntheses[0])
+	}
+	if q1.Pre != 0 || q1.Post != 0.35 {
+		t.Fatalf("chunk 1 phoneme lengths wrong: pre=%v post=%v (raw=%s)", q1.Pre, q1.Post, eng.seenSyntheses[1])
 	}
 	// 2 chunks * 1000 bytes = 2000 bytes = 2 full + 1 padded frames? Wait: 2000/960 = 2.08 -> 3 Opus frames * (4 + 3) = 21 bytes.
 	if len(opusBody) != 21 {
@@ -929,7 +940,12 @@ func (e *borrowedStubEngine) SynthesisWith(q []byte, styleID uint32, upspeak boo
 	return fn(wav)
 }
 
-func (e *borrowedStubEngine) RenderPCMWith(q []byte, styleID uint32, upspeak bool, fn func(pcm []byte) error) error {
+func (e *borrowedStubEngine) RenderPCMWith(ctx context.Context, q []byte, styleID uint32, upspeak bool, fn func(pcm []byte) error) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	e.mu.Lock()
 	e.renderWithCalls++
 	e.mu.Unlock()
@@ -1481,9 +1497,120 @@ func TestV1TTSStreamingSplitsMultiSentenceEarlyUnderDefaultMaxChunkRunes(t *test
 	if len(streamQueries) != 2 || streamQueries[0] != "本日は晴天なり。" {
 		t.Fatalf("stream queries = %q, want 2 chunks starting with first sentence", streamQueries)
 	}
-	if len(streamSyntheses) != 2 ||
-		!strings.Contains(streamSyntheses[0], `"postPhonemeLength":0.28`) ||
-		!strings.Contains(streamSyntheses[1], `"prePhonemeLength":0`) {
-		t.Fatalf("expected inter-sentence pause on chunk 0 and pre=0 on chunk 1, got %q", streamSyntheses)
+	if len(streamSyntheses) != 2 {
+		t.Fatalf("expected 2 stream syntheses, got %q", streamSyntheses)
+	}
+	var sq0, sq1 struct {
+		Pre  float64 `json:"prePhonemeLength"`
+		Post float64 `json:"postPhonemeLength"`
+	}
+	if err := json.Unmarshal([]byte(streamSyntheses[0]), &sq0); err != nil {
+		t.Fatalf("unmarshal stream chunk 0: %v", err)
+	}
+	if err := json.Unmarshal([]byte(streamSyntheses[1]), &sq1); err != nil {
+		t.Fatalf("unmarshal stream chunk 1: %v", err)
+	}
+	if sq0.Post != 0.28 || sq1.Pre != 0 {
+		t.Fatalf("expected inter-sentence pause (0.28) on chunk 0 and pre=0 on chunk 1, got chunk0=%+v chunk1=%+v", sq0, sq1)
+	}
+}
+
+type blockingSynthesisEngine struct {
+	*stubEngine
+	onSynthesis func()
+}
+
+func (e *blockingSynthesisEngine) Synthesis(audioQueryJSON []byte, styleID uint32, upspeak bool) ([]byte, error) {
+	if e.onSynthesis != nil {
+		e.onSynthesis()
+	}
+	return e.stubEngine.Synthesis(audioQueryJSON, styleID, upspeak)
+}
+
+func TestV1StatusConcurrencyFieldsAndSurfaceAGlobalCap(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+
+	env := newTestServer(t,
+		withPoolConfig(func(cfg *pool.Config) {
+			cfg.ConcurrentSessions = true
+			cfg.MaxConcurrentSynth = 1
+			cfg.SynthConcurrencyPerVVM = 1
+		}),
+		withEngineWrap(func(base *stubEngine) core.Engine {
+			return &blockingSynthesisEngine{
+				stubEngine: base,
+				onSynthesis: func() {
+					enteredOnce.Do(func() { close(entered) })
+					<-release
+				},
+			}
+		}),
+	)
+
+	// 1. Verify /v1/status exposes concurrency metadata.
+	resp, err := http.Get(env.ts.URL + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		ConcurrentSessions     bool `json:"concurrent_sessions"`
+		MaxConcurrentSynth     int  `json:"max_concurrent_synth"`
+		SynthConcurrencyPerVVM int  `json:"synth_concurrency_per_vvm"`
+		InFlight               int  `json:"in_flight"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !st.ConcurrentSessions || st.MaxConcurrentSynth != 1 || st.SynthConcurrencyPerVVM != 1 || st.InFlight != 0 {
+		t.Fatalf("unexpected /v1/status concurrency fields: %+v", st)
+	}
+
+	// 2. Start one Surface A /synthesis call holding the sole global synthesis permit.
+	doneFirst := make(chan int, 1)
+	go func() {
+		r, rErr := http.Post(env.ts.URL+"/synthesis?speaker=3", "application/json", strings.NewReader(`{"accent_phrases":[]}`))
+		if rErr != nil {
+			doneFirst <- 0
+			return
+		}
+		_, _ = io.ReadAll(r.Body)
+		r.Body.Close()
+		doneFirst <- r.StatusCode
+	}()
+	<-entered
+
+	// /v1/status must report in_flight == 1 while synthesis holds the global permit.
+	respBusy, err := http.Get(env.ts.URL + "/v1/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewDecoder(respBusy.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	respBusy.Body.Close()
+	if st.InFlight != 1 {
+		t.Fatalf("in_flight while Surface A synthesis active = %d, want 1", st.InFlight)
+	}
+
+	// Second Surface A /synthesis call blocks on global semaphore and honors client cancel.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancel()
+	req2, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, env.ts.URL+"/synthesis?speaker=3", strings.NewReader(`{"accent_phrases":[]}`))
+	req2.Header.Set("Content-Type", "application/json")
+	if resp2, err2 := http.DefaultClient.Do(req2); err2 == nil {
+		resp2.Body.Close()
+		t.Fatalf("expected 2nd /synthesis to time out waiting on global cap, got status %d", resp2.StatusCode)
+	}
+
+	// Release first request and verify in_flight returns to 0.
+	close(release)
+	if code := <-doneFirst; code != http.StatusOK {
+		t.Fatalf("first /synthesis status = %d, want 200", code)
+	}
+	if snap := env.pool.Status(); snap.InFlight != 0 {
+		t.Fatalf("in_flight after /synthesis release = %d, want 0", snap.InFlight)
 	}
 }

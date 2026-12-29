@@ -47,7 +47,7 @@ func (*Synthesizer) RenderPCM([]byte, uint32, bool) ([]byte, error) {
 func (*Synthesizer) SynthesisWith([]byte, uint32, bool, func([]byte) error) error {
 	return ErrUnsupportedPlatform
 }
-func (*Synthesizer) RenderPCMWith([]byte, uint32, bool, func([]byte) error) error {
+func (*Synthesizer) RenderPCMWith(context.Context, []byte, uint32, bool, func([]byte) error) error {
 	return ErrUnsupportedPlatform
 }
 func (*Synthesizer) RenderPCMStreamWith(context.Context, []byte, uint32, bool, int, int, func([]byte, bool) error) error {

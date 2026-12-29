@@ -192,12 +192,26 @@ func (s *Server) handleSynthesis(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	releaseSynthSlot, err := s.pool.AcquireSynthSlot(r.Context())
+	if err != nil {
+		writePoolOrEngineError(w, r.Context(), err)
+		return
+	}
+	defer releaseSynthSlot()
+
 	lease, err := s.pool.Acquire(r.Context(), styleID)
 	if err != nil {
 		writePoolOrEngineError(w, r.Context(), err)
 		return
 	}
 	defer lease.Release()
+
+	releaseGate, err := lease.AcquireSynthGate(r.Context())
+	if err != nil {
+		writePoolOrEngineError(w, r.Context(), err)
+		return
+	}
+	defer releaseGate()
 
 	if be, ok := s.engine.(core.BorrowedEngine); ok {
 		err := be.SynthesisWith(normalized, styleID, upspeak, func(wav []byte) error {

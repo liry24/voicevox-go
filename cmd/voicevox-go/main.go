@@ -135,6 +135,9 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 		"speakers", cat.SpeakerCount(),
 		"scan_ms", time.Since(scanStart).Milliseconds(),
 		"cpu_num_threads", cfg.CPUNumThreads,
+		"concurrent_sessions", cfg.ConcurrentSessions,
+		"max_concurrent_synth", cfg.MaxConcurrentSynth,
+		"synth_concurrency_per_vvm", cfg.SynthConcurrencyPerVVM,
 	)
 
 	shutdownCtx, shutdownCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -166,19 +169,22 @@ func runWithDeps(args []string, getenv func(string) string, stdin io.Reader, std
 	purgeOnEvict := cfg.PurgeOnEvict
 	freeOSMemOnIdle := cfg.FreeOSMemOnIdle
 	vvmPool := pool.New(cat, synth, reclaimer, pool.Config{
-		BaseSlots:           cfg.BaseSlots,
-		MaxSlots:            cfg.MaxSlots,
-		BaseIdleTTL:         cfg.BaseIdleTTL,
-		BurstIdleTTL:        cfg.BurstIdleTTL,
-		MinDwellTTL:         cfg.MinDwellTTL,
-		UnclaimedPrewarmTTL: cfg.UnclaimedPrewarmTTL,
-		MaxRSSMB:            cfg.MaxRSSMB,
-		PurgeOnEvict:        &purgeOnEvict,
-		FreeOSMemOnIdle:     &freeOSMemOnIdle,
-		AcquireWaitTimeout:  cfg.AcquireWaitTimeout,
-		PathResolver:        store,
-		BaseContext:         bgCtx,
-		Logger:              logger,
+		BaseSlots:              cfg.BaseSlots,
+		MaxSlots:               cfg.MaxSlots,
+		BaseIdleTTL:            cfg.BaseIdleTTL,
+		BurstIdleTTL:           cfg.BurstIdleTTL,
+		MinDwellTTL:            cfg.MinDwellTTL,
+		UnclaimedPrewarmTTL:    cfg.UnclaimedPrewarmTTL,
+		MaxRSSMB:               cfg.MaxRSSMB,
+		MaxConcurrentSynth:     cfg.MaxConcurrentSynth,
+		SynthConcurrencyPerVVM: cfg.SynthConcurrencyPerVVM,
+		ConcurrentSessions:     cfg.ConcurrentSessions,
+		PurgeOnEvict:           &purgeOnEvict,
+		FreeOSMemOnIdle:        &freeOSMemOnIdle,
+		AcquireWaitTimeout:     cfg.AcquireWaitTimeout,
+		PathResolver:           store,
+		BaseContext:            bgCtx,
+		Logger:                 logger,
 	})
 	defer func() {
 		if err := vvmPool.Close(); err != nil {

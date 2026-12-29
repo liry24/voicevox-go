@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -20,16 +21,18 @@ import (
 )
 
 const (
-	DefaultBaseSlots           = 1
-	DefaultMaxSlots            = 2
-	DefaultBaseIdleTTL         = 90 * time.Second
-	DefaultBurstIdleTTL        = 45 * time.Second
-	DefaultMinDwellTTL         = 30 * time.Second
-	DefaultUnclaimedPrewarmTTL = 30 * time.Second
-	DefaultMaxRSSMB            = 2400
-	DefaultCohortWindow        = 10 * time.Minute
-	DefaultCohortFloorTTL      = 45 * time.Second
-	DefaultAcquireWaitTimeout  = 2 * time.Second
+	DefaultBaseSlots              = 1
+	DefaultMaxSlots               = 2
+	DefaultBaseIdleTTL            = 90 * time.Second
+	DefaultBurstIdleTTL           = 45 * time.Second
+	DefaultMinDwellTTL            = 30 * time.Second
+	DefaultUnclaimedPrewarmTTL    = 30 * time.Second
+	DefaultMaxRSSMB               = 2400
+	DefaultCohortWindow           = 10 * time.Minute
+	DefaultCohortFloorTTL         = 45 * time.Second
+	DefaultAcquireWaitTimeout     = 2 * time.Second
+	DefaultMaxConcurrentSynth     = 4
+	DefaultSynthConcurrencyPerVVM = 1
 )
 
 var (
@@ -91,6 +94,15 @@ type Config struct {
 	CohortFloorTTL time.Duration
 	// AcquireWaitTimeout bounds waiting when all slots are busy. 0 uses DefaultAcquireWaitTimeout; negative disables waiting.
 	AcquireWaitTimeout time.Duration
+	// MaxConcurrentSynth caps process-wide active synthesis requests across all loaded VVMs.
+	// 0 uses DefaultMaxConcurrentSynth (4).
+	MaxConcurrentSynth int
+	// SynthConcurrencyPerVVM caps concurrent synthesis requests sharing a single loaded VVM.
+	// 0 uses DefaultSynthConcurrencyPerVVM (1); clamped to MaxConcurrentSynth.
+	SynthConcurrencyPerVVM int
+	// ConcurrentSessions reports whether voicevox_core shared-weight concurrent CPU sessions
+	// (VV_CORE_CONCURRENT_SESSIONS) are enabled for observability in /v1/status.
+	ConcurrentSessions bool
 	// PurgeOnEvict controls whether native allocator arenas are purged after eviction or deferred unload.
 	// Nil defaults to true.
 	PurgeOnEvict *bool
@@ -134,16 +146,18 @@ const maxPolicySlots = 64
 // DefaultConfig returns the specification's default pool parameters.
 func DefaultConfig() Config {
 	return Config{
-		BaseSlots:           DefaultBaseSlots,
-		MaxSlots:            DefaultMaxSlots,
-		BaseIdleTTL:         DefaultBaseIdleTTL,
-		BurstIdleTTL:        DefaultBurstIdleTTL,
-		MinDwellTTL:         DefaultMinDwellTTL,
-		UnclaimedPrewarmTTL: DefaultUnclaimedPrewarmTTL,
-		MaxRSSMB:            DefaultMaxRSSMB,
-		CohortWindow:        DefaultCohortWindow,
-		CohortFloorTTL:      DefaultCohortFloorTTL,
-		AcquireWaitTimeout:  DefaultAcquireWaitTimeout,
+		BaseSlots:              DefaultBaseSlots,
+		MaxSlots:               DefaultMaxSlots,
+		BaseIdleTTL:            DefaultBaseIdleTTL,
+		BurstIdleTTL:           DefaultBurstIdleTTL,
+		MinDwellTTL:            DefaultMinDwellTTL,
+		UnclaimedPrewarmTTL:    DefaultUnclaimedPrewarmTTL,
+		MaxRSSMB:               DefaultMaxRSSMB,
+		CohortWindow:           DefaultCohortWindow,
+		CohortFloorTTL:         DefaultCohortFloorTTL,
+		AcquireWaitTimeout:     DefaultAcquireWaitTimeout,
+		MaxConcurrentSynth:     DefaultMaxConcurrentSynth,
+		SynthConcurrencyPerVVM: DefaultSynthConcurrencyPerVVM,
 	}
 }
 
@@ -185,6 +199,15 @@ func normalizeConfig(cfg Config) Config {
 	} else if cfg.AcquireWaitTimeout == 0 {
 		cfg.AcquireWaitTimeout = DefaultAcquireWaitTimeout
 	}
+	if cfg.MaxConcurrentSynth <= 0 {
+		cfg.MaxConcurrentSynth = DefaultMaxConcurrentSynth
+	}
+	if cfg.SynthConcurrencyPerVVM <= 0 {
+		cfg.SynthConcurrencyPerVVM = DefaultSynthConcurrencyPerVVM
+	}
+	if cfg.SynthConcurrencyPerVVM > cfg.MaxConcurrentSynth {
+		cfg.SynthConcurrencyPerVVM = cfg.MaxConcurrentSynth
+	}
 	if cfg.BaseContext == nil {
 		cfg.BaseContext = context.Background()
 	}
@@ -219,11 +242,12 @@ type Lease struct {
 	once      sync.Once
 }
 
-// AcquireSynthGate acquires the per-VVM synthesis gate for this lease's loaded model.
-// voicevox_core serializes decoder inference per loaded VVM via an internal session mutex;
-// serializing whole synthesis requests per VVM prevents two concurrent streams on the same
-// VVM from interleaving slices (which doubles effective RTF and causes underruns) while
-// allowing streams on distinct VVMs to execute in parallel.
+// AcquireSynthGate acquires a per-VVM synthesis permit for this lease's loaded model.
+// When SynthConcurrencyPerVVM == 1 (default with VV_CORE_CONCURRENT_SESSIONS=false),
+// whole synthesis requests are serialized per VVM to prevent slice interleaving on
+// mutex-locked sessions while allowing distinct VVMs to execute in parallel. When
+// SynthConcurrencyPerVVM > 1 (with VV_CORE_CONCURRENT_SESSIONS=true), up to that many
+// inferences may share the same loaded VVM's immutable weights concurrently.
 // The returned release function is idempotent and must be called when synthesis finishes.
 func (l *Lease) AcquireSynthGate(ctx context.Context) (func(), error) {
 	if l == nil || l.synthGate == nil {
@@ -235,16 +259,41 @@ func (l *Lease) AcquireSynthGate(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var closedCh <-chan struct{}
+	if l.pool != nil {
+		closedCh = l.pool.closedCh
+		select {
+		case <-closedCh:
+			return nil, ErrClosed
+		default:
+		}
+	}
 	select {
+	case <-closedCh:
+		return nil, ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case l.synthGate <- struct{}{}:
+		if closedCh != nil {
+			select {
+			case <-closedCh:
+				<-l.synthGate
+				return nil, ErrClosed
+			default:
+			}
+		}
+		if l.pool != nil {
+			l.pool.activeExecSynth.Add(1)
+		}
 		var once sync.Once
 		return func() {
 			once.Do(func() {
+				if l.pool != nil {
+					l.pool.activeExecSynth.Add(-1)
+				}
 				<-l.synthGate
 			})
 		}, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }
 
@@ -293,24 +342,28 @@ type SlotStatus struct {
 
 // StatusSnapshot captures the current runtime pool state and cumulative counters.
 type StatusSnapshot struct {
-	LoadedSlots         int          `json:"loaded_slots"`
-	BaseSlots           int          `json:"base_slots"`
-	MaxSlots            int          `json:"max_slots"`
-	BaseIdleTTLSeconds  float64      `json:"base_idle_ttl_seconds"`
-	BurstIdleTTLSeconds float64      `json:"burst_idle_ttl_seconds"`
-	MaxRSSMB            int          `json:"max_rss_mb"`
-	PurgeOnEvict        bool         `json:"purge_on_evict"`
-	FreeOSMemOnIdle     bool         `json:"free_os_mem_on_idle"`
-	RSSMB               float64      `json:"rss_mb"`
-	Hits                uint64       `json:"hits"`
-	Loads               uint64       `json:"loads"`
-	Reloads             uint64       `json:"reloads"`
-	Evictions           uint64       `json:"evictions"`
-	CapacityEvictions   uint64       `json:"capacity_evictions"`
-	IdleExpirations     uint64       `json:"idle_expirations"`
-	ExplicitUnloads     uint64       `json:"explicit_unloads"`
-	SkippedPoolBusy     uint64       `json:"skipped_pool_busy"`
-	Slots               []SlotStatus `json:"slots"`
+	LoadedSlots            int          `json:"loaded_slots"`
+	BaseSlots              int          `json:"base_slots"`
+	MaxSlots               int          `json:"max_slots"`
+	BaseIdleTTLSeconds     float64      `json:"base_idle_ttl_seconds"`
+	BurstIdleTTLSeconds    float64      `json:"burst_idle_ttl_seconds"`
+	MaxRSSMB               int          `json:"max_rss_mb"`
+	PurgeOnEvict           bool         `json:"purge_on_evict"`
+	FreeOSMemOnIdle        bool         `json:"free_os_mem_on_idle"`
+	ConcurrentSessions     bool         `json:"concurrent_sessions"`
+	MaxConcurrentSynth     int          `json:"max_concurrent_synth"`
+	SynthConcurrencyPerVVM int          `json:"synth_concurrency_per_vvm"`
+	InFlight               int          `json:"in_flight"`
+	RSSMB                  float64      `json:"rss_mb"`
+	Hits                   uint64       `json:"hits"`
+	Loads                  uint64       `json:"loads"`
+	Reloads                uint64       `json:"reloads"`
+	Evictions              uint64       `json:"evictions"`
+	CapacityEvictions      uint64       `json:"capacity_evictions"`
+	IdleExpirations        uint64       `json:"idle_expirations"`
+	ExplicitUnloads        uint64       `json:"explicit_unloads"`
+	SkippedPoolBusy        uint64       `json:"skipped_pool_busy"`
+	Slots                  []SlotStatus `json:"slots"`
 }
 
 type loadMode uint8
@@ -323,13 +376,16 @@ const (
 
 // Options holds immutable runtime dependencies and settings that never change after New.
 type Options struct {
-	CohortWindow       time.Duration
-	CohortFloorTTL     time.Duration
-	AcquireWaitTimeout time.Duration
-	PathResolver       PathResolver
-	BaseContext        context.Context
-	Clock              Clock
-	Logger             *slog.Logger
+	CohortWindow           time.Duration
+	CohortFloorTTL         time.Duration
+	AcquireWaitTimeout     time.Duration
+	MaxConcurrentSynth     int
+	SynthConcurrencyPerVVM int
+	ConcurrentSessions     bool
+	PathResolver           PathResolver
+	BaseContext            context.Context
+	Clock                  Clock
+	Logger                 *slog.Logger
 }
 
 // Policy holds mutable residency and reclamation parameters guarded by Pool.mu.
@@ -432,13 +488,16 @@ func splitConfig(cfg Config) (Options, Policy) {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 	opts := Options{
-		CohortWindow:       cfg.CohortWindow,
-		CohortFloorTTL:     cfg.CohortFloorTTL,
-		AcquireWaitTimeout: cfg.AcquireWaitTimeout,
-		PathResolver:       cfg.PathResolver,
-		BaseContext:        cfg.BaseContext,
-		Clock:              cfg.Clock,
-		Logger:             logger,
+		CohortWindow:           cfg.CohortWindow,
+		CohortFloorTTL:         cfg.CohortFloorTTL,
+		AcquireWaitTimeout:     cfg.AcquireWaitTimeout,
+		MaxConcurrentSynth:     cfg.MaxConcurrentSynth,
+		SynthConcurrencyPerVVM: cfg.SynthConcurrencyPerVVM,
+		ConcurrentSessions:     cfg.ConcurrentSessions,
+		PathResolver:           cfg.PathResolver,
+		BaseContext:            cfg.BaseContext,
+		Clock:                  cfg.Clock,
+		Logger:                 logger,
 	}
 	policy := Policy{
 		BaseSlots:           cfg.BaseSlots,
@@ -470,6 +529,11 @@ type Pool struct {
 	catalog   *catalog.Catalog
 	loader    ModelLoader
 	reclaimer mem.Reclaimer
+
+	globalSynthSem  chan struct{}
+	inFlightSynth   atomic.Int64
+	activeExecSynth atomic.Int64
+	closedCh        chan struct{}
 
 	sf     singleflight.Group
 	loadMu sync.Mutex // serializes miss/admission/eviction decisions without blocking cache hits
@@ -504,18 +568,69 @@ func New(cat *catalog.Catalog, loader ModelLoader, reclaimer mem.Reclaimer, cfg 
 		reclaimer = mem.DefaultReclaimer{}
 	}
 	return &Pool{
-		opts:          opts,
-		catalog:       cat,
-		loader:        loader,
-		reclaimer:     reclaimer,
-		policy:        policy,
-		slots:         make(map[core.ModelID]*slot),
-		unloading:     make(map[core.ModelID]chan struct{}),
-		everLoaded:    make(map[core.ModelID]bool),
-		loadingModels: make(map[core.ModelID]int),
-		waitingModels: make(map[core.ModelID]int),
-		lastIdleAt:    opts.Clock.Now(),
-		slotNotify:    make(chan struct{}),
+		opts:           opts,
+		catalog:        cat,
+		loader:         loader,
+		reclaimer:      reclaimer,
+		globalSynthSem: make(chan struct{}, opts.MaxConcurrentSynth),
+		closedCh:       make(chan struct{}),
+		policy:         policy,
+		slots:          make(map[core.ModelID]*slot),
+		unloading:      make(map[core.ModelID]chan struct{}),
+		everLoaded:     make(map[core.ModelID]bool),
+		loadingModels:  make(map[core.ModelID]int),
+		waitingModels:  make(map[core.ModelID]int),
+		lastIdleAt:     opts.Clock.Now(),
+		slotNotify:     make(chan struct{}),
+	}
+}
+
+// AcquireSynthSlot acquires a process-wide synthesis concurrency permit before calling Acquire.
+// Acquiring the global cap ahead of pool.Acquire bounds total active syntheses across all loaded
+// VVMs (preventing multi-VVM oversubscription) and ensures queued callers do not increment
+// slot.inFlight or block VVM eviction/unload while waiting.
+// The returned release function is idempotent and must be called after Lease.Release.
+func (p *Pool) AcquireSynthSlot(ctx context.Context) (func(), error) {
+	if p == nil || p.globalSynthSem == nil {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case <-p.closedCh:
+		return nil, ErrClosed
+	default:
+	}
+
+	select {
+	case <-p.closedCh:
+		return nil, ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case p.globalSynthSem <- struct{}{}:
+		select {
+		case <-p.closedCh:
+			<-p.globalSynthSem
+			return nil, ErrClosed
+		default:
+		}
+		p.inFlightSynth.Add(1)
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				rem := p.inFlightSynth.Add(-1)
+				<-p.globalSynthSem
+				if rem == 0 {
+					p.mu.Lock()
+					p.updateLastIdleLocked()
+					p.mu.Unlock()
+				}
+			})
+		}, nil
 	}
 }
 
@@ -1101,7 +1216,7 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 			lastUsedAt: now,
 			unclaimed:  mode == loadModePrewarmUnclaimed,
 			isBurst:    isBurst && len(p.slots) >= p.policy.BaseSlots,
-			synthGate:  make(chan struct{}, 1),
+			synthGate:  make(chan struct{}, p.opts.SynthConcurrencyPerVVM),
 		}
 		p.slots[loadedID] = s
 		p.scheduleIdleTimerLocked(s, now, p.slotIdleTTL(s))
@@ -1114,18 +1229,34 @@ func (p *Pool) loadModel(rec catalog.VVMRecord, mode loadMode) error {
 // VVM slot so burst admission does not overshoot MaxRSSMB by a full model footprint.
 const projectedBurstSlotRSSMB = 90.0
 
+// estimatedInFlightScratchMB estimates transient per-request ONNX Runtime activation scratch
+// memory while synthesis executes inside AcquireSynthGate. Subtracting this transient delta
+// avoids spurious burst suppression or 503 rejections during shared-weight concurrent bursts.
+const estimatedInFlightScratchMB = 95.0
+
 func (p *Pool) rssAllowsBurst() bool {
 	p.mu.Lock()
 	maxRSS := p.policy.MaxRSSMB
+	canBurst := p.policy.MaxSlots > p.policy.BaseSlots
 	p.mu.Unlock()
+	if !canBurst {
+		return false
+	}
 	if maxRSS < 0 {
 		return true
+	}
+	// Sample activeExecSynth before CurrentRSSMB so a synthesis entering AcquireSynthGate
+	// after the RSS snapshot cannot deduct scratch not yet reflected in rss.
+	active := p.activeExecSynth.Load()
+	if active < 0 {
+		active = 0
 	}
 	rss, err := p.reclaimer.CurrentRSSMB()
 	if err != nil || rss <= 0 {
 		return true
 	}
-	return rss+projectedBurstSlotRSSMB <= float64(maxRSS)
+	effectiveRSS := max(0.0, rss-float64(active)*estimatedInFlightScratchMB)
+	return effectiveRSS+projectedBurstSlotRSSMB <= float64(maxRSS)
 }
 
 func (p *Pool) releaseLease(modelID core.ModelID) {
@@ -1375,24 +1506,28 @@ func (p *Pool) Status() StatusSnapshot {
 	})
 
 	return StatusSnapshot{
-		LoadedSlots:         len(slotStatuses),
-		BaseSlots:           p.policy.BaseSlots,
-		MaxSlots:            p.policy.MaxSlots,
-		BaseIdleTTLSeconds:  p.policy.BaseIdleTTL.Seconds(),
-		BurstIdleTTLSeconds: p.policy.BurstIdleTTL.Seconds(),
-		MaxRSSMB:            p.policy.MaxRSSMB,
-		PurgeOnEvict:        p.policy.PurgeOnEvict,
-		FreeOSMemOnIdle:     p.policy.FreeOSMemOnIdle,
-		RSSMB:               rss,
-		Hits:                p.hits,
-		Loads:               p.loads,
-		Reloads:             p.reloads,
-		Evictions:           p.evictions,
-		CapacityEvictions:   p.capacityEvictions,
-		IdleExpirations:     p.idleExpirations,
-		ExplicitUnloads:     p.explicitUnloads,
-		SkippedPoolBusy:     p.skippedPoolBusy,
-		Slots:               slotStatuses,
+		LoadedSlots:            len(slotStatuses),
+		BaseSlots:              p.policy.BaseSlots,
+		MaxSlots:               p.policy.MaxSlots,
+		BaseIdleTTLSeconds:     p.policy.BaseIdleTTL.Seconds(),
+		BurstIdleTTLSeconds:    p.policy.BurstIdleTTL.Seconds(),
+		MaxRSSMB:               p.policy.MaxRSSMB,
+		PurgeOnEvict:           p.policy.PurgeOnEvict,
+		FreeOSMemOnIdle:        p.policy.FreeOSMemOnIdle,
+		ConcurrentSessions:     p.opts.ConcurrentSessions,
+		MaxConcurrentSynth:     p.opts.MaxConcurrentSynth,
+		SynthConcurrencyPerVVM: p.opts.SynthConcurrencyPerVVM,
+		InFlight:               int(p.inFlightSynth.Load()),
+		RSSMB:                  rss,
+		Hits:                   p.hits,
+		Loads:                  p.loads,
+		Reloads:                p.reloads,
+		Evictions:              p.evictions,
+		CapacityEvictions:      p.capacityEvictions,
+		IdleExpirations:        p.idleExpirations,
+		ExplicitUnloads:        p.explicitUnloads,
+		SkippedPoolBusy:        p.skippedPoolBusy,
+		Slots:                  slotStatuses,
 	}
 }
 
@@ -1407,6 +1542,7 @@ func (p *Pool) Close() error {
 		return nil
 	}
 	p.closed = true
+	close(p.closedCh)
 	p.notifySlotAvailableLocked()
 	for _, s := range p.slots {
 		stopTimerLocked(s)
@@ -1452,7 +1588,7 @@ func (p *Pool) Close() error {
 }
 
 func (p *Pool) isIdleLocked() bool {
-	return len(p.slots) == 0 && p.loadingCount == 0 && p.waitingCount == 0
+	return len(p.slots) == 0 && p.loadingCount == 0 && p.waitingCount == 0 && p.inFlightSynth.Load() == 0
 }
 
 func (p *Pool) updateLastIdleLocked() {

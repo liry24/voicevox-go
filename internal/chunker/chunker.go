@@ -36,6 +36,21 @@ type StreamChunk struct {
 // preferring sentence boundaries, then clause punctuation, then whitespace,
 // and falling back to a rune-aligned hard cut.
 func Split(text string, maxRunes int) []string {
+	streamChunks := SplitChunks(text, maxRunes)
+	if len(streamChunks) == 0 {
+		return nil
+	}
+	chunks := make([]string, len(streamChunks))
+	for i, c := range streamChunks {
+		chunks[i] = c.Text
+	}
+	return chunks
+}
+
+// SplitChunks behaves identically to Split while also reporting whether each chunk terminates
+// at a natural sentence or paragraph boundary so buffered (stream=false) multi-chunk synthesis
+// preserves inter-sentence pauses without inserting silence on mid-sentence cuts.
+func SplitChunks(text string, maxRunes int) []StreamChunk {
 	if maxRunes <= 0 {
 		maxRunes = DefaultMaxRunes
 	}
@@ -46,11 +61,14 @@ func Split(text string, maxRunes int) []string {
 	}
 
 	if utf8.RuneCountInString(normalized) <= maxRunes {
-		return []string{normalized}
+		return []StreamChunk{{
+			Text:        normalized,
+			SentenceEnd: true,
+		}}
 	}
 
 	paragraphs := strings.Split(normalized, "\n")
-	var chunks []string
+	var chunks []StreamChunk
 
 	for _, para := range paragraphs {
 		para = strings.TrimSpace(para)
@@ -58,10 +76,37 @@ func Split(text string, maxRunes int) []string {
 			continue
 		}
 
-		chunks = appendOverlongRunes(chunks, []rune(para), maxRunes)
+		subParts := appendOverlongRunes(nil, []rune(para), maxRunes)
+		for j, part := range subParts {
+			isParaEnd := j == len(subParts)-1
+			var nextRunes []rune
+			if j+1 < len(subParts) {
+				nextRunes = []rune(subParts[j+1])
+			}
+			nextStartsClosingBracket := len(nextRunes) > 0 && isClosingBracket(nextRunes[0])
+			nextStartsQuoteParticle := len(nextRunes) > 0 && startsWithJapaneseQuotingParticle(nextRunes)
+			chunks = append(chunks, StreamChunk{
+				Text:        part,
+				SentenceEnd: isParaEnd || (endsWithSentencePunct(part) && !nextStartsClosingBracket && !(endsWithDialogueQuote(part) && nextStartsQuoteParticle)),
+			})
+		}
 	}
 
 	return chunks
+}
+
+func endsWithDialogueQuote(s string) bool {
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return r == '」' || r == '』'
+}
+
+func endsWithSentencePunct(s string) bool {
+	runes := []rune(s)
+	i := len(runes) - 1
+	for i >= 0 && isClosingBracket(runes[i]) {
+		i--
+	}
+	return i >= 0 && isSentenceEnd(runes[i])
 }
 
 type streamSegment struct {

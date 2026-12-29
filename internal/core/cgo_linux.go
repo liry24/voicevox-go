@@ -309,14 +309,14 @@ func (s *Synthesizer) TTS(text string, styleID uint32, enableInterrogativeUpspea
 // RenderPCM computes intermediate audio features and renders raw 24 kHz 16-bit LE mono PCM.
 func (s *Synthesizer) RenderPCM(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool) ([]byte, error) {
 	return cloneFromWith(func(fn func([]byte) error) error {
-		return s.RenderPCMWith(audioQueryJSON, styleID, enableInterrogativeUpspeak, fn)
+		return s.RenderPCMWith(context.Background(), audioQueryJSON, styleID, enableInterrogativeUpspeak, fn)
 	})
 }
 
 // RenderPCMWith computes intermediate audio features and lends raw 24 kHz 16-bit LE mono PCM
 // directly to fn without copying. Callers MUST NOT retain references to pcm after fn returns.
-func (s *Synthesizer) RenderPCMWith(audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error {
-	return s.RenderPCMStreamWith(context.Background(), audioQueryJSON, styleID, enableInterrogativeUpspeak, 0, 0, func(pcm []byte, _ bool) error {
+func (s *Synthesizer) RenderPCMWith(ctx context.Context, audioQueryJSON []byte, styleID uint32, enableInterrogativeUpspeak bool, fn func(pcm []byte) error) error {
+	return s.RenderPCMStreamWith(ctx, audioQueryJSON, styleID, enableInterrogativeUpspeak, 0, 0, func(pcm []byte, _ bool) error {
 		return fn(pcm)
 	})
 }
