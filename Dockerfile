@@ -24,13 +24,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && echo "${VVM_TERMS_SHA256}  /out/licenses/TERMS.txt" | sha256sum -c -
 
 # ------------------------------------------------------------------------------
-# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.6)
+# Stage 2: voicevox_onnxruntime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.7)
 # ------------------------------------------------------------------------------
 FROM debian:trixie-slim AS libs-downloader
 
-ARG CORE_VERSION=v0.17.1-liry.6
-ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.6/voicevox_core-linux-x64-v0.17.1-liry.6.tar.gz"
-ARG CORE_SHA256="4fcf797d38ccf170c890efee8d13fcf8c0614de754de7769902edf10ccf0151a"
+ARG CORE_VERSION=v0.17.1-liry.7
+ARG CORE_URL="https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.7/voicevox_core-linux-x64-v0.17.1-liry.7.tar.gz"
+ARG CORE_SHA256="f5cfae4ae5274ec37c61c67d6fba549fe3081ac2ea02e55db7c1a8821d80f9f1"
 
 ENV ORT_URL="https://github.com/VOICEVOX/onnxruntime-builder/releases/download/voicevox_onnxruntime-1.23.2/voicevox_onnxruntime-linux-x64-1.23.2.tgz"
 ENV ORT_SHA256="0860cfbd5a80201b1bf95cae13ca2db8dc01f32f5674cc8193146047a9212fdb"
@@ -130,7 +130,7 @@ COPY --from=libs-downloader /out/licenses/ONNXRUNTIME_TERMS.txt /usr/share/licen
 COPY --from=libs-downloader /out/licenses/VOICEVOX_CORE_LICENSE /usr/share/licenses/voicevox-go/VOICEVOX_CORE_LICENSE
 COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/licenses/voicevox-go/
 
-# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.6)
+# Layer 3: Native VOICEVOX ONNX Runtime (1.23.2) & liry24/voicevox_core (v0.17.1-liry.7)
 COPY --from=libs-downloader /out/lib/ /usr/local/lib/
 RUN ldconfig
 
@@ -156,7 +156,7 @@ ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
     VV_CORE_PURGE_JTALK_ON_EMPTY=true \
     VV_CORE_JTALK_MADV_RANDOM=true \
     VV_CORE_DECODE_CHUNK_FRAMES=250 \
-    VV_CORE_PURGE_ALLOCATOR=true \
+    VV_CORE_PURGE_ALLOCATOR=false \
     VV_CORE_MMAP_VVM=true \
     VV_CORE_ORT_MEM_PATTERN=true \
     VV_CORE_ORT_FLUSH_TO_ZERO=true

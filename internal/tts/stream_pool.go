@@ -34,9 +34,14 @@ func getStreamPCMBuf(n int) *[]byte {
 }
 
 func putStreamPCMBuf(bp *[]byte) {
+	putStreamPCMBufTo(&streamPCMBufPool, bp)
+}
+
+func putStreamPCMBufTo(pool *sync.Pool, bp *[]byte) bool {
 	if bp == nil || cap(*bp) > streamPCMBufMaxCap {
-		return
+		return false
 	}
 	*bp = (*bp)[:0]
-	streamPCMBufPool.Put(bp)
+	pool.Put(bp)
+	return true
 }

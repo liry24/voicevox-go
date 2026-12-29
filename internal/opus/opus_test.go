@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"sync"
 	"testing"
 )
 
@@ -294,6 +295,102 @@ func TestPoolReuseCapacityAndClose(t *testing.T) {
 	for i, c := range created {
 		if c.closeCalls != 1 {
 			t.Fatalf("expected created[%d] closed once on Close, got %d", i, c.closeCalls)
+		}
+	}
+}
+
+func TestPoolCapsDistinctBitrateBuckets(t *testing.T) {
+	var created []*fakeFrameEncoder
+	p := NewPool(func(bitrate int) (Encoder, error) {
+		e := &fakeFrameEncoder{}
+		created = append(created, e)
+		return e, nil
+	}, 2)
+
+	totalRates := DefaultMaxPoolBuckets + 4
+	encs := make([]Encoder, totalRates)
+	for i := range totalRates {
+		br := 16000 + i*1000
+		enc, err := p.Acquire(br)
+		if err != nil {
+			t.Fatalf("Acquire(%d): %v", br, err)
+		}
+		encs[i] = enc
+	}
+	for i, enc := range encs {
+		p.Release(16000+i*1000, enc)
+	}
+
+	p.mu.Lock()
+	bucketCount := len(p.buckets)
+	p.mu.Unlock()
+	if bucketCount != DefaultMaxPoolBuckets {
+		t.Fatalf("bucket count = %d, want %d", bucketCount, DefaultMaxPoolBuckets)
+	}
+	for i := range DefaultMaxPoolBuckets {
+		if created[i].closeCalls != 0 {
+			t.Fatalf("expected retained encoder[%d] open, got closeCalls=%d", i, created[i].closeCalls)
+		}
+	}
+	for i := DefaultMaxPoolBuckets; i < totalRates; i++ {
+		if created[i].closeCalls != 1 {
+			t.Fatalf("expected overflow bitrate encoder[%d] closed immediately, got closeCalls=%d", i, created[i].closeCalls)
+		}
+	}
+
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for i, c := range created {
+		if c.closeCalls != 1 {
+			t.Fatalf("expected created[%d] closed exactly once, got %d", i, c.closeCalls)
+		}
+	}
+}
+
+func TestPoolConcurrentAcquireReleaseCloseAcrossBitrates(t *testing.T) {
+	var mu sync.Mutex
+	var created []*fakeFrameEncoder
+	p := NewPool(func(bitrate int) (Encoder, error) {
+		e := &fakeFrameEncoder{}
+		mu.Lock()
+		created = append(created, e)
+		mu.Unlock()
+		return e, nil
+	}, 2)
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 24 {
+				br := 16000 + ((id*7+i)%(DefaultMaxPoolBuckets+6))*1000
+				enc, err := p.Acquire(br)
+				if err != nil {
+					t.Errorf("Acquire(%d): %v", br, err)
+					return
+				}
+				p.Release(br, enc)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	p.mu.Lock()
+	buckets := len(p.buckets)
+	p.mu.Unlock()
+	if buckets > DefaultMaxPoolBuckets {
+		t.Fatalf("bucket count = %d, exceeded cap %d", buckets, DefaultMaxPoolBuckets)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, c := range created {
+		if c.closeCalls != 1 {
+			t.Fatalf("expected created[%d] closed once, got %d", i, c.closeCalls)
 		}
 	}
 }
