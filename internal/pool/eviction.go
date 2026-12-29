@@ -24,13 +24,14 @@ func (p *Pool) hasEvictableIdleSlotLocked() bool {
 	return false
 }
 
-func (p *Pool) hasPrewarmEvictableSlotLocked(now time.Time) bool {
+func (p *Pool) prewarmEvictableCountLocked(now time.Time) int {
+	n := 0
 	for id, s := range p.slots {
 		if p.isSlotEvictableLocked(id, s) && now.Sub(s.loadedAt) >= p.policy.MinDwellTTL {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 func (p *Pool) pickLRULocked(match func(*slot) bool) *slot {

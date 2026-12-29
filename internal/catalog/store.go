@@ -169,6 +169,35 @@ func (s *ModelStore) scanCacheDir(byCacheName map[string]VVMRecord) error {
 		return fmt.Errorf("read lazy VVM cache dir %q: %w", s.cacheDir, err)
 	}
 
+	pinnedPaths := make(map[string]struct{}, len(s.pinned))
+	pinnedInfos := make([]os.FileInfo, 0, len(s.pinned))
+	for _, pinnedPath := range s.pinned {
+		cleanPinned := filepath.Clean(pinnedPath)
+		pinnedPaths[cleanPinned] = struct{}{}
+		if fi, statErr := os.Stat(cleanPinned); statErr == nil {
+			pinnedInfos = append(pinnedInfos, fi)
+		}
+	}
+	isPinnedVVM := func(vvmPath string) bool {
+		cleanPath := filepath.Clean(vvmPath)
+		if _, ok := pinnedPaths[cleanPath]; ok {
+			return true
+		}
+		if len(pinnedInfos) == 0 {
+			return false
+		}
+		fi, statErr := os.Stat(cleanPath)
+		if statErr != nil {
+			return false
+		}
+		for _, pfi := range pinnedInfos {
+			if os.SameFile(fi, pfi) {
+				return true
+			}
+		}
+		return false
+	}
+
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -184,11 +213,31 @@ func (s *ModelStore) scanCacheDir(byCacheName map[string]VVMRecord) error {
 			continue
 		}
 
+		if strings.HasSuffix(name, sidecarSuffix) {
+			vvmName := strings.TrimSuffix(name, sidecarSuffix)
+			if strings.EqualFold(filepath.Ext(vvmName), ".vvm") {
+				if _, ok := byCacheName[vvmName]; !ok && !isPinnedVVM(filepath.Join(s.cacheDir, vvmName)) {
+					if rmErr := os.Remove(fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						s.logger.Warn("failed to remove orphaned VVM sidecar", "path", fullPath, "error", rmErr)
+					}
+				}
+			}
+			continue
+		}
+
 		if !strings.EqualFold(filepath.Ext(name), ".vvm") {
 			continue
 		}
 		rec, ok := byCacheName[name]
 		if !ok {
+			if isPinnedVVM(fullPath) {
+				continue
+			}
+			s.logger.Info("removing orphaned cached VVM outside active lazy catalog", "file", name)
+			if rmErr := os.Remove(fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				s.logger.Warn("failed to remove orphaned cached VVM", "path", fullPath, "error", rmErr)
+			}
+			removeSidecar(fullPath)
 			continue
 		}
 		fi, err := entry.Info()

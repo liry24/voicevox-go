@@ -32,11 +32,13 @@ static int vv_has_jemalloc(void) {
 }
 
 // jemalloc MALLCTL_ARENAS_ALL (1U << 12 = 4096); libjemalloc-dev is not installed in builder/CI.
+#define VV_MALLCTL_TCACHE_FLUSH "thread.tcache.flush"
 #define VV_MALLCTL_ARENAS_ALL_PURGE "arena.4096.purge"
 
 static int vv_purge_allocator(void) {
 	vv_mallctl_fn fn = vv_get_mallctl();
 	if (fn != NULL) {
+		(void)fn(VV_MALLCTL_TCACHE_FLUSH, NULL, NULL, NULL, 0);
 		int rc = fn(VV_MALLCTL_ARENAS_ALL_PURGE, NULL, NULL, NULL, 0);
 		return (rc == 0) ? 1 : -rc;
 	}

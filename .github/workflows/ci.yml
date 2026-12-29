@@ -21,10 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
 
@@ -49,11 +49,11 @@ jobs:
           tar -xzf /tmp/ort.tgz -C /tmp/ort
           sudo cp -a /tmp/ort/voicevox_onnxruntime-linux-x64-1.23.2/lib/libvoicevox_onnxruntime.so* /usr/local/lib/
 
-          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.6/voicevox_core-linux-x64-v0.17.1-liry.6.tar.gz" -o /tmp/core.tar.gz
-          echo "4fcf797d38ccf170c890efee8d13fcf8c0614de754de7769902edf10ccf0151a  /tmp/core.tar.gz" | sha256sum -c -
+          curl -fsSL "https://github.com/liry24/voicevox_core/releases/download/v0.17.1-liry.7/voicevox_core-linux-x64-v0.17.1-liry.7.tar.gz" -o /tmp/core.tar.gz
+          echo "f5cfae4ae5274ec37c61c67d6fba549fe3081ac2ea02e55db7c1a8821d80f9f1  /tmp/core.tar.gz" | sha256sum -c -
           tar -xzf /tmp/core.tar.gz -C /tmp/core
-          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.6/include/voicevox_core.h /usr/local/include/voicevox_core.h
-          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.6/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
+          sudo cp /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.7/include/voicevox_core.h /usr/local/include/voicevox_core.h
+          sudo cp -a /tmp/core/voicevox_core-linux-x64-v0.17.1-liry.7/lib/libvoicevox_core.so /usr/local/lib/libvoicevox_core.so
           sudo ldconfig
           rm -rf /tmp/ort.tgz /tmp/core.tar.gz /tmp/ort /tmp/core
 
@@ -71,12 +71,12 @@ jobs:
     needs: test
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build minimal image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           load: true

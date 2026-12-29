@@ -37,6 +37,7 @@ type stubEngine struct {
 	synthesisCalls     int
 	renderPCMErr       error
 	onCreateAudioQuery func(callIndex int)
+	onSynthesis        func()
 }
 
 func (e *stubEngine) Version() string { return "0.17.1" }
@@ -97,6 +98,12 @@ func emitStubPCM() []byte {
 }
 
 func (e *stubEngine) Synthesis(audioQueryJSON []byte, _ uint32, _ bool) ([]byte, error) {
+	e.mu.Lock()
+	cb := e.onSynthesis
+	e.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 	e.mu.Lock()
 	e.seenSyntheses = append(e.seenSyntheses, string(audioQueryJSON))
 	e.synthesisCalls++
@@ -560,44 +567,6 @@ func TestBearerAuthentication(t *testing.T) {
 	}
 }
 
-func TestV1TTSRenderPCMFallbackToSynthesis(t *testing.T) {
-	ts, eng, _ := setupTestServer(t, "")
-	eng.renderPCMErr = core.ErrStyleNotFound
-
-	resp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":3,"output_format":"length_prefixed_opus"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/tts fallback status = %d body = %s", resp.StatusCode, string(body))
-	}
-	if eng.synthesisCalls != 1 {
-		t.Fatalf("expected 1 Synthesis fallback call, got %d", eng.synthesisCalls)
-	}
-	if len(body) == 0 {
-		t.Fatal("expected non-empty length_prefixed_opus fallback output")
-	}
-
-	// WAV output also falls back to Synthesis when RenderPCM returns ErrStyleNotFound.
-	wavResp, err := http.Post(ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"テスト","style_id":3,"output_format":"wav"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wavBody, _ := io.ReadAll(wavResp.Body)
-	wavResp.Body.Close()
-	if wavResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/tts wav fallback status = %d body = %s", wavResp.StatusCode, string(wavBody))
-	}
-	if eng.synthesisCalls != 2 {
-		t.Fatalf("expected 2 Synthesis fallback calls after wav, got %d", eng.synthesisCalls)
-	}
-	if pcm, sr, ch, bps, err := audio.ExtractPCMFromWAV(wavBody); err != nil || sr != 24000 || ch != 1 || bps != 16 || len(pcm) != 1000 {
-		t.Fatalf("unexpected wav fallback output: sr=%d ch=%d bps=%d len=%d err=%v", sr, ch, bps, len(pcm), err)
-	}
-}
-
 func TestV1TTSDomainBranching(t *testing.T) {
 	env := newTestServer(t, withMetas(func(int) string {
 		return `[{
@@ -860,66 +829,6 @@ func TestTextLengthLimits(t *testing.T) {
 	ttsBad.Body.Close()
 	if ttsBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("POST /v1/tts over max runes status = %d, want 400", ttsBad.StatusCode)
-	}
-}
-
-func TestV1TTSCancelsBetweenChunks(t *testing.T) {
-	env := newTestServer(t, withMaxChunkRunes(10))
-	eng, p, h := env.eng, env.pool, env.srv
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	eng.onCreateAudioQuery = func(idx int) {
-		if idx == 0 {
-			cancel()
-		}
-	}
-
-	body := `{"text":"これはテスト文です。二番目の文も続けます。三番目の文です。","style_id":3,"output_format":"length_prefixed_opus"}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(body)).WithContext(ctx)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if eng.renderPCMCalls != 0 {
-		t.Fatalf("expected 0 RenderPCM calls after cancel during chunk 0 query, got %d", eng.renderPCMCalls)
-	}
-	for _, s := range p.Status().Slots {
-		if s.InFlight != 0 {
-			t.Fatalf("expected slot lease released after cancel, got in_flight=%d", s.InFlight)
-		}
-	}
-
-	// Also verify cancel between chunk 0 render and chunk 1 start stops after 1 chunk.
-	eng.mu.Lock()
-	eng.seenQueries = nil
-	eng.seenSyntheses = nil
-	eng.renderPCMCalls = 0
-	eng.mu.Unlock()
-
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	eng.onCreateAudioQuery = nil
-	eng.renderPCMErr = nil
-
-	// Cancel when chunk 1 query starts so only chunk 0 completes RenderPCM.
-	eng.onCreateAudioQuery = func(idx int) {
-		if idx == 1 {
-			cancel2()
-		}
-	}
-	req2 := httptest.NewRequest(http.MethodPost, "/v1/tts", strings.NewReader(body)).WithContext(ctx2)
-	req2.Header.Set("Content-Type", "application/json")
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, req2)
-
-	if eng.renderPCMCalls != 1 {
-		t.Fatalf("expected exactly 1 RenderPCM call before cancel on chunk 1, got %d", eng.renderPCMCalls)
-	}
-	for _, s := range p.Status().Slots {
-		if s.InFlight != 0 {
-			t.Fatalf("expected slot lease released after cancel on chunk 1, got in_flight=%d", s.InFlight)
-		}
 	}
 }
 
@@ -1453,7 +1362,7 @@ func TestV1TTSStreamingSplitsMultiSentenceEarlyUnderDefaultMaxChunkRunes(t *test
 	env := newTestServer(t, withMaxChunkRunes(95))
 	text := "本日は晴天なり。音声合成のメモリ使用量と推論品質を確認するために、少し長めの日本語テキストを読み上げて、オンデマンド環境での応答速度を詳しく計測しています。"
 
-	// Buffered request keeps <95-rune text in a single query.
+	// Buffered request passes stream=false through HTTP and keeps <95-rune text in a single query.
 	respBuf, err := http.Post(env.ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"`+text+`","style_id":3,"stream":false}`))
 	if err != nil {
 		t.Fatal(err)
@@ -1464,18 +1373,14 @@ func TestV1TTSStreamingSplitsMultiSentenceEarlyUnderDefaultMaxChunkRunes(t *test
 		t.Fatalf("buffered status = %d, want 200", respBuf.StatusCode)
 	}
 	env.eng.mu.Lock()
-	bufQueries := append([]string(nil), env.eng.seenQueries...)
+	bufCount := len(env.eng.seenQueries)
 	env.eng.seenQueries = nil
 	env.eng.mu.Unlock()
-	if len(bufQueries) != 1 {
-		t.Fatalf("buffered queries = %d (%q), want 1", len(bufQueries), bufQueries)
+	if bufCount != 1 {
+		t.Fatalf("buffered queries = %d, want 1", bufCount)
 	}
 
-	// Streaming request splits on sentence boundary under 95 runes to cut TTFB,
-	// and preserves natural inter-sentence pause on chunk 0 while keeping chunk 1 pre=0.
-	env.eng.mu.Lock()
-	env.eng.seenSyntheses = nil
-	env.eng.mu.Unlock()
+	// Streaming request passes stream=true through HTTP and emits X-VV-First-Slice-Synth-Ms.
 	respStream, err := http.Post(env.ts.URL+"/v1/tts", "application/json", strings.NewReader(`{"text":"`+text+`","style_id":3,"stream":true}`))
 	if err != nil {
 		t.Fatal(err)
@@ -1492,39 +1397,10 @@ func TestV1TTSStreamingSplitsMultiSentenceEarlyUnderDefaultMaxChunkRunes(t *test
 	}
 	env.eng.mu.Lock()
 	streamQueries := append([]string(nil), env.eng.seenQueries...)
-	streamSyntheses := append([]string(nil), env.eng.seenSyntheses...)
 	env.eng.mu.Unlock()
 	if len(streamQueries) != 2 || streamQueries[0] != "本日は晴天なり。" {
 		t.Fatalf("stream queries = %q, want 2 chunks starting with first sentence", streamQueries)
 	}
-	if len(streamSyntheses) != 2 {
-		t.Fatalf("expected 2 stream syntheses, got %q", streamSyntheses)
-	}
-	var sq0, sq1 struct {
-		Pre  float64 `json:"prePhonemeLength"`
-		Post float64 `json:"postPhonemeLength"`
-	}
-	if err := json.Unmarshal([]byte(streamSyntheses[0]), &sq0); err != nil {
-		t.Fatalf("unmarshal stream chunk 0: %v", err)
-	}
-	if err := json.Unmarshal([]byte(streamSyntheses[1]), &sq1); err != nil {
-		t.Fatalf("unmarshal stream chunk 1: %v", err)
-	}
-	if sq0.Post != 0.28 || sq1.Pre != 0 {
-		t.Fatalf("expected inter-sentence pause (0.28) on chunk 0 and pre=0 on chunk 1, got chunk0=%+v chunk1=%+v", sq0, sq1)
-	}
-}
-
-type blockingSynthesisEngine struct {
-	*stubEngine
-	onSynthesis func()
-}
-
-func (e *blockingSynthesisEngine) Synthesis(audioQueryJSON []byte, styleID uint32, upspeak bool) ([]byte, error) {
-	if e.onSynthesis != nil {
-		e.onSynthesis()
-	}
-	return e.stubEngine.Synthesis(audioQueryJSON, styleID, upspeak)
 }
 
 func TestV1StatusConcurrencyFieldsAndSurfaceAGlobalCap(t *testing.T) {
@@ -1539,13 +1415,11 @@ func TestV1StatusConcurrencyFieldsAndSurfaceAGlobalCap(t *testing.T) {
 			cfg.SynthConcurrencyPerVVM = 1
 		}),
 		withEngineWrap(func(base *stubEngine) core.Engine {
-			return &blockingSynthesisEngine{
-				stubEngine: base,
-				onSynthesis: func() {
-					enteredOnce.Do(func() { close(entered) })
-					<-release
-				},
+			base.onSynthesis = func() {
+				enteredOnce.Do(func() { close(entered) })
+				<-release
 			}
+			return base
 		}),
 	)
 

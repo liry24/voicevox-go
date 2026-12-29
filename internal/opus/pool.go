@@ -8,11 +8,16 @@ import (
 // DefaultPoolPerBitrate bounds how many idle Opus encoders are retained per target bitrate.
 const DefaultPoolPerBitrate = 4
 
+// DefaultMaxPoolBuckets bounds how many distinct bitrate buckets are retained in the pool
+// so arbitrary client-supplied bitrates cannot accumulate native C OpusEncoder allocations.
+const DefaultMaxPoolBuckets = 8
+
 // Pool reuses stateful Opus encoders across requests, keyed by validated bitrate.
 // Only encoders implementing FrameEncoder (with Reset) are returned to the pool.
 type Pool struct {
 	factory    Factory
 	maxPerRate int
+	maxBuckets int
 
 	mu      sync.Mutex
 	closed  bool
@@ -30,6 +35,7 @@ func NewPool(factory Factory, maxPerBitrate int) *Pool {
 	return &Pool{
 		factory:    factory,
 		maxPerRate: maxPerBitrate,
+		maxBuckets: DefaultMaxPoolBuckets,
 		buckets:    make(map[int]chan Encoder),
 	}
 }
@@ -66,7 +72,7 @@ func (p *Pool) Acquire(bitrate int) (Encoder, error) {
 }
 
 // Release returns enc to the pool for bitrate, or closes it if the pool is closed,
-// full, or enc does not implement FrameEncoder.
+// full, at bucket capacity, or enc does not implement FrameEncoder.
 func (p *Pool) Release(bitrate int, enc Encoder) {
 	if enc == nil {
 		return
@@ -89,6 +95,11 @@ func (p *Pool) Release(bitrate int, enc Encoder) {
 	}
 	ch := p.buckets[br]
 	if ch == nil {
+		if len(p.buckets) >= p.maxBuckets {
+			p.mu.Unlock()
+			_ = enc.Close()
+			return
+		}
 		ch = make(chan Encoder, p.maxPerRate)
 		p.buckets[br] = ch
 	}

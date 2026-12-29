@@ -519,6 +519,7 @@ func TestPoolExplicitAndDeferredUnload(t *testing.T) {
 	}
 
 	// Releasing l0 should immediately unload 0.vvm using allocator-only purge (no STW GC).
+	allocBeforeDeferred := reclaimer.purgeAllocatorCalls.Load()
 	l0.Release()
 	loaded0, _ := p.IsLoadedStyle(0)
 	if loaded0 {
@@ -527,8 +528,8 @@ func TestPoolExplicitAndDeferredUnload(t *testing.T) {
 	if reclaimer.purgeCalls.Load() != 1 {
 		t.Fatalf("expected full purge count to remain 1 on deferred release, got %d", reclaimer.purgeCalls.Load())
 	}
-	if reclaimer.purgeAllocatorCalls.Load() != 1 {
-		t.Fatalf("expected 1 PurgeAllocator call on deferred release, got %d", reclaimer.purgeAllocatorCalls.Load())
+	if got := reclaimer.purgeAllocatorCalls.Load() - allocBeforeDeferred; got != 1 {
+		t.Fatalf("expected 1 PurgeAllocator call on deferred release, got %d", got)
 	}
 
 	// Re-acquiring style 0 should increment Reloads (not Loads).
@@ -1032,8 +1033,9 @@ func TestPoolEvictionUsesPurgeAllocatorNotFullPurge(t *testing.T) {
 	}
 	l1.Release()
 
-	if got := reclaimer.purgeAllocatorCalls.Load(); got != 1 {
-		t.Fatalf("expected 1 PurgeAllocator call on eviction, got %d", got)
+	// 1 after initial load of 0, 1 after evicting 0, 1 after loading 1 (0 full Purge calls).
+	if got := reclaimer.purgeAllocatorCalls.Load(); got != 3 {
+		t.Fatalf("expected 3 PurgeAllocator calls across load/evict/load, got %d", got)
 	}
 	if got := reclaimer.purgeCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 full Purge calls on eviction, got %d", got)
@@ -1094,6 +1096,7 @@ func TestPoolUpdatePolicyDynamicSlotsTTLsPurgeAndRace(t *testing.T) {
 		woke <- err
 	}()
 	time.Sleep(25 * time.Millisecond)
+	allocBeforeDisable := reclaimer.purgeAllocatorCalls.Load()
 	snap, err := p.UpdatePolicy(PolicyUpdate{
 		BaseSlots:       ptr(2),
 		MaxSlots:        ptr(3),
@@ -1123,14 +1126,14 @@ func TestPoolUpdatePolicyDynamicSlotsTTLsPurgeAndRace(t *testing.T) {
 		t.Fatal("expected style 0 alive after BaseIdleTTL extended to 120s")
 	}
 
-	// 4. FreeOSMemOnIdle=false & PurgeOnEvict=false suppress idle expiry purge.
+	// 4. FreeOSMemOnIdle=false & PurgeOnEvict=false suppress both post-load and idle expiry purges.
 	clk.Advance(60 * time.Second) // t=130s -> both expire
 	if st := p.Status(); st.LoadedSlots != 0 {
 		t.Fatalf("expected 0 slots after 120s TTL, got %d", st.LoadedSlots)
 	}
-	if reclaimer.purgeCalls.Load() != 0 || reclaimer.purgeAllocatorCalls.Load() != 0 {
-		t.Fatalf("expected zero purges when flags disabled, got full=%d alloc=%d",
-			reclaimer.purgeCalls.Load(), reclaimer.purgeAllocatorCalls.Load())
+	if reclaimer.purgeCalls.Load() != 0 || reclaimer.purgeAllocatorCalls.Load() != allocBeforeDisable {
+		t.Fatalf("expected zero purges after flags disabled, got full=%d allocDelta=%d",
+			reclaimer.purgeCalls.Load(), reclaimer.purgeAllocatorCalls.Load()-allocBeforeDisable)
 	}
 
 	// 5. Validation errors.
@@ -1187,14 +1190,17 @@ func TestPoolDropPageCacheAndUnloadReclaimMode(t *testing.T) {
 	if got := env.reclaimer.dropPageCacheCalls.Load(); got != 1 {
 		t.Fatalf("expected 1 DropPageCache call on load, got %d", got)
 	}
+	if got := env.reclaimer.purgeAllocatorCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 PurgeAllocator call on load when PurgeOnEvict=true, got %d", got)
+	}
 	if _, err := env.pool.UnloadAll(); err != nil {
 		t.Fatalf("UnloadAll: %v", err)
 	}
 	if got := env.reclaimer.purgeCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 full Purge calls when FreeOSMemOnIdle=false, got %d", got)
 	}
-	if got := env.reclaimer.purgeAllocatorCalls.Load(); got != 1 {
-		t.Fatalf("expected 1 PurgeAllocator call when FreeOSMemOnIdle=false and PurgeOnEvict=true, got %d", got)
+	if got := env.reclaimer.purgeAllocatorCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 PurgeAllocator calls (load + unload) when FreeOSMemOnIdle=false and PurgeOnEvict=true, got %d", got)
 	}
 }
 
@@ -1510,5 +1516,158 @@ func TestPoolRSSAllowsBurstDeductsInFlightScratch(t *testing.T) {
 	env.reclaimer.rssMB.Store(1000)
 	if env.pool.rssAllowsBurst() {
 		t.Fatal("expected rssAllowsBurst() == false when activeExecSynth == 0 and rss + headroom > MaxRSSMB")
+	}
+}
+
+func TestPoolLoadModelEnforcesShrinkAndRSSBurstCap(t *testing.T) {
+	t.Run("shrink MaxSlots evicts down to new cap on next load", func(t *testing.T) {
+		env := newTestPoolEnv(t, 5, func(cfg *Config) {
+			cfg.BaseSlots = 1
+			cfg.MaxSlots = 4
+			cfg.MaxRSSMB = -1
+			cfg.MinDwellTTL = 5 * time.Second
+		})
+		ctx := context.Background()
+
+		for sid := range uint32(4) {
+			l, err := env.pool.Acquire(ctx, sid)
+			if err != nil {
+				t.Fatalf("Acquire(%d): %v", sid, err)
+			}
+			l.Release()
+			env.clk.Advance(time.Second)
+		}
+		if got := env.pool.Status().LoadedSlots; got != 4 {
+			t.Fatalf("LoadedSlots before shrink = %d, want 4", got)
+		}
+
+		// Shrink MaxSlots from 4 -> 2, then load a 5th model.
+		// Must evict 3 models so final LoadedSlots == 2 (not 4).
+		if _, err := env.pool.UpdatePolicy(PolicyUpdate{MaxSlots: ptr(2)}); err != nil {
+			t.Fatalf("UpdatePolicy shrink: %v", err)
+		}
+		env.clk.Advance(10 * time.Second)
+		l4, err := env.pool.Acquire(ctx, 4)
+		if err != nil {
+			t.Fatalf("Acquire(4) after shrink: %v", err)
+		}
+		l4.Release()
+
+		st := env.pool.Status()
+		if st.LoadedSlots != 2 {
+			t.Fatalf("LoadedSlots after shrink load = %d, want 2", st.LoadedSlots)
+		}
+		if st.CapacityEvictions != 3 {
+			t.Fatalf("CapacityEvictions = %d, want 3", st.CapacityEvictions)
+		}
+	})
+
+	t.Run("RSS above MaxRSSMB evicts burst slots down to BaseSlots", func(t *testing.T) {
+		env := newTestPoolEnv(t, 4, func(cfg *Config) {
+			cfg.BaseSlots = 1
+			cfg.MaxSlots = 3
+			cfg.MaxRSSMB = 500
+			cfg.MinDwellTTL = 5 * time.Second
+		})
+		ctx := context.Background()
+		env.reclaimer.rssMB.Store(200)
+
+		for sid := range uint32(3) {
+			l, err := env.pool.Acquire(ctx, sid)
+			if err != nil {
+				t.Fatalf("Acquire(%d): %v", sid, err)
+			}
+			l.Release()
+			env.clk.Advance(time.Second)
+		}
+		if got := env.pool.Status().LoadedSlots; got != 3 {
+			t.Fatalf("LoadedSlots before RSS pressure = %d, want 3", got)
+		}
+
+		// Simulate RSS exceeding MaxRSSMB so rssAllowsBurst() returns false.
+		env.reclaimer.rssMB.Store(600)
+		env.clk.Advance(10 * time.Second)
+		l3, err := env.pool.Acquire(ctx, 3)
+		if err != nil {
+			t.Fatalf("Acquire(3) under RSS pressure: %v", err)
+		}
+		l3.Release()
+
+		st := env.pool.Status()
+		if st.LoadedSlots != 1 {
+			t.Fatalf("LoadedSlots under RSS pressure = %d, want BaseSlots=1", st.LoadedSlots)
+		}
+		if st.CapacityEvictions != 3 {
+			t.Fatalf("CapacityEvictions = %d, want 3", st.CapacityEvictions)
+		}
+	})
+}
+
+func TestPoolLoadPurgeOnEvictPolicy(t *testing.T) {
+	env := newTestPoolEnv(t, 2, func(cfg *Config) {
+		cfg.BaseSlots = 1
+		cfg.MaxSlots = 1
+		cfg.MinDwellTTL = -1
+		cfg.PurgeOnEvict = ptr(false)
+	})
+	ctx := context.Background()
+
+	l0, err := env.pool.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0.Release()
+
+	l1, err := env.pool.Acquire(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1.Release()
+
+	if got := env.reclaimer.purgeAllocatorCalls.Load(); got != 0 {
+		t.Fatalf("PurgeOnEvict=false: expected 0 PurgeAllocator calls across load+evict+load, got %d", got)
+	}
+}
+
+func TestPoolPrewarmShrinkAvoidsPartialEviction(t *testing.T) {
+	env := newTestPoolEnv(t, 5, func(cfg *Config) {
+		cfg.BaseSlots = 1
+		cfg.MaxSlots = 4
+		cfg.MaxRSSMB = -1
+		cfg.MinDwellTTL = 30 * time.Second
+	})
+	ctx := context.Background()
+
+	// Load slot 0 early so it passes MinDwell, then slots 1..3 recently so they remain MinDwell-protected.
+	l0, err := env.pool.Acquire(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0.Release()
+	env.clk.Advance(40 * time.Second)
+	for _, sid := range []uint32{1, 2, 3} {
+		l, err := env.pool.Acquire(ctx, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Release()
+	}
+
+	// Shrink MaxSlots 4 -> 2: loading a 5th model needs 3 evictions, but only 1 slot is past MinDwell.
+	if _, err := env.pool.UpdatePolicy(PolicyUpdate{MaxSlots: ptr(2)}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, _, err := env.pool.Prewarm(ctx, []uint32{4}, true)
+	if err != nil {
+		t.Fatalf("Prewarm: %v", err)
+	}
+	if len(res) != 1 || res[0].Status != "skipped_pool_busy" {
+		t.Fatalf("expected skipped_pool_busy, got %+v", res)
+	}
+	st := env.pool.Status()
+	if st.LoadedSlots != 4 || st.CapacityEvictions != 0 {
+		t.Fatalf("expected zero destructive evictions when Prewarm skips after shrink, got loaded=%d evictions=%d",
+			st.LoadedSlots, st.CapacityEvictions)
 	}
 }

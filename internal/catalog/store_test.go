@@ -600,6 +600,132 @@ func TestModelStoreSizeMismatchRemovesSidecar(t *testing.T) {
 	}
 }
 
+func TestModelStoreStartupRemovesOrphanedVVMAndSidecar(t *testing.T) {
+	dir := t.TempDir()
+	validPayload := []byte("valid-active-catalog-vvm")
+	manifest, ids := testManifestWithPayloads(map[string][]byte{"1.vvm": validPayload})
+	cat, err := Build(BuildOptions{Tier: TierFull, Manifest: manifest})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validVVM := filepath.Join(dir, "1.vvm")
+	orphanVVM := filepath.Join(dir, "99.vvm")
+	orphanVVMSc := filepath.Join(dir, "99.vvm.verified")
+	danglingSc := filepath.Join(dir, "88.vvm.verified")
+	unrelated := filepath.Join(dir, "notes.txt")
+	unrelatedSc := filepath.Join(dir, "notes.txt.verified")
+	for path, data := range map[string][]byte{
+		validVVM:    validPayload,
+		orphanVVM:   []byte("old-tier-vvm"),
+		orphanVVMSc: []byte(`{"size":12,"mtime_unix_nano":1,"sha256":"abc"}`),
+		danglingSc:  []byte(`{"size":1,"mtime_unix_nano":1,"sha256":"def"}`),
+		unrelated:   []byte("keep me"),
+		unrelatedSc: []byte("keep me too"),
+	} {
+		if err := os.WriteFile(path, data, 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store, err := NewModelStore(StoreConfig{Catalog: cat, CacheDir: dir, MaxCacheBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("NewModelStore: %v", err)
+	}
+	if _, ok := store.cached[ids["1.vvm"]]; !ok {
+		t.Fatal("expected valid 1.vvm to remain tracked in cache")
+	}
+	if got := store.Stats().CachedBytes; got != int64(len(validPayload)) {
+		t.Fatalf("CachedBytes = %d, want %d", got, len(validPayload))
+	}
+	for _, kept := range []string{validVVM, unrelated, unrelatedSc} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected file %s preserved, err=%v", filepath.Base(kept), err)
+		}
+	}
+	for _, removed := range []string{orphanVVM, orphanVVMSc, danglingSc} {
+		if _, err := os.Stat(removed); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected orphaned file %s removed on startup scan, err=%v", filepath.Base(removed), err)
+		}
+	}
+}
+
+func TestModelStoreStartupPreservesPinnedVVMWhenModelsDirEqualsCacheDir(t *testing.T) {
+	sharedDir := t.TempDir()
+	pinnedPayload := []byte("pinned-local-model-0")
+	lazyPayload := []byte("valid-lazy-model-1")
+	manifest, ids := testManifestWithPayloads(map[string][]byte{
+		"0.vvm": pinnedPayload,
+		"1.vvm": lazyPayload,
+	})
+
+	pinnedVVM := filepath.Join(sharedDir, "0.vvm")
+	pinnedVVMSc := filepath.Join(sharedDir, "0.vvm.verified")
+	if err := os.WriteFile(pinnedVVM, pinnedPayload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pinnedVVMSc, []byte(`{"size":20,"mtime_unix_nano":1,"sha256":"pinned"}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build catalog with ModelsDir == sharedDir so 0.vvm is LocalPinned while 1.vvm is lazy.
+	cat, err := Build(BuildOptions{
+		ModelsDir: sharedDir,
+		Tier:      TierFull,
+		Manifest:  manifest,
+		Inspector: InspectorFunc(func(path string) (core.ModelID, string, error) {
+			if filepath.Base(path) != "0.vvm" {
+				t.Fatalf("unexpected ModelsDir scan path %s", path)
+			}
+			return ids["0.vvm"], `[{"name":"Pinned","speaker_uuid":"u-p","version":"0.17.1","styles":[{"name":"N","id":100,"type":"streaming_talk"}]}]`, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	// Populate both a valid lazy VVM and an orphaned VVM inside the same directory,
+	// and point CacheDir through a symlink alias to also exercise os.SameFile protection.
+	lazyVVM := filepath.Join(sharedDir, "1.vvm")
+	orphanVVM := filepath.Join(sharedDir, "99.vvm")
+	orphanVVMSc := filepath.Join(sharedDir, "99.vvm.verified")
+	for path, data := range map[string][]byte{
+		lazyVVM:     lazyPayload,
+		orphanVVM:   []byte("orphan"),
+		orphanVVMSc: []byte(`{"size":6,"mtime_unix_nano":1,"sha256":"x"}`),
+	} {
+		if err := os.WriteFile(path, data, 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliasDir := filepath.Join(t.TempDir(), "cache-link")
+	if err := os.Symlink(sharedDir, aliasDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	store, err := NewModelStore(StoreConfig{Catalog: cat, CacheDir: aliasDir, MaxCacheBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("NewModelStore: %v", err)
+	}
+	for _, kept := range []string{pinnedVVM, pinnedVVMSc, lazyVVM} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved when ModelsDir aliases CacheDir, err=%v", filepath.Base(kept), err)
+		}
+	}
+	for _, removed := range []string{orphanVVM, orphanVVMSc} {
+		if _, err := os.Stat(removed); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected orphan %s removed, err=%v", filepath.Base(removed), err)
+		}
+	}
+	resolved, err := store.ResolvePath(context.Background(), ids["0.vvm"])
+	if err != nil {
+		t.Fatalf("ResolvePath(pinned): %v", err)
+	}
+	if _, err := os.Stat(resolved); err != nil {
+		t.Fatalf("resolved pinned path %s missing: %v", resolved, err)
+	}
+}
+
 func BenchmarkVerifyCachedFile(b *testing.B) {
 	dir := b.TempDir()
 	payload := make([]byte, 16<<20) // 16 MiB
